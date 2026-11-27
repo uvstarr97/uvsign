@@ -1,0 +1,544 @@
+use crate::{
+    chains::{self, NATIVE},
+    config::{self, Config, Ctx},
+    mcp, ops, setup, ui,
+    verify::{self, Action, Role},
+};
+use alloy_primitives::{Address, U256};
+use serde_json::{json, Value};
+use std::{io::Read, sync::Arc, time::Instant};
+
+const HELP: &str = "\
+uvsign · the local signer for uvmcp
+
+Examples
+  uvsign                                  guided setup (first run)
+  uvsign status                           connection, chains, wallets
+  uvsign verify swap.json --from 0xYOU    decode and check a transaction, offline
+  uvsign burner new --fund 50 USDC --expires 24h
+  uvsign burner list
+  uvsign agent-key new                    key for budget mode
+
+Commands
+  serve [--tor]        run as an MCP server on stdio (what your MCP client starts)
+  setup [--json]       print the config block for Claude Desktop, Claude Code, Cursor
+  status [--json]      check uvmcp, the RPCs and your wallets
+  verify <file|->      independent decode; --from, --sell --amount --buy [--min-out]
+  keystore new|import  create or import an encrypted keystore
+  agent-key new|show   the agent key for budget mode (--allow-unpriced to opt in)
+  burner new|list|sweep|close
+
+Flags
+  --tor    everything through Tor (socks5h://127.0.0.1:9050)
+  --json   machine-readable output
+  --debug  show internal errors
+";
+
+struct Args {
+    rest: Vec<String>,
+    tor: bool,
+    json: bool,
+    debug: bool,
+}
+
+impl Args {
+    fn parse() -> Args {
+        let mut a = Args { rest: vec![], tor: false, json: false, debug: false };
+        for s in std::env::args().skip(1) {
+            match s.as_str() {
+                "--tor" => a.tor = true,
+                "--json" => a.json = true,
+                "--debug" => a.debug = true,
+                _ => a.rest.push(s),
+            }
+        }
+        a
+    }
+
+    fn flag(&mut self, name: &str) -> bool {
+        let before = self.rest.len();
+        self.rest.retain(|s| s != name);
+        self.rest.len() != before
+    }
+
+    fn value(&mut self, name: &str) -> Option<String> {
+        let i = self.rest.iter().position(|s| s == name)?;
+        if i + 1 >= self.rest.len() {
+            return None;
+        }
+        let v = self.rest.remove(i + 1);
+        self.rest.remove(i);
+        Some(v)
+    }
+
+    fn values(&mut self, name: &str, n: usize) -> Option<Vec<String>> {
+        let i = self.rest.iter().position(|s| s == name)?;
+        if i + n >= self.rest.len() {
+            return None;
+        }
+        let v: Vec<String> = self.rest.drain(i..=i + n).skip(1).collect();
+        Some(v)
+    }
+}
+
+type Fail = (String, String);
+
+fn fail(what: impl Into<String>, todo: impl Into<String>) -> Fail {
+    (what.into(), todo.into())
+}
+
+pub fn main() -> i32 {
+    let mut a = Args::parse();
+    if !a.debug {
+        std::panic::set_hook(Box::new(|_| ui::error("uvsign hit an internal error.", "Run again with --debug and report what it prints.")));
+    }
+    if a.rest.first().is_some_and(|s| s == "--help" || s == "-h" || s == "help") {
+        print!("{HELP}");
+        return 0;
+    }
+    if a.rest.first().is_some_and(|s| s == "--version" || s == "-V") {
+        println!("uvsign {}", env!("CARGO_PKG_VERSION"));
+        return 0;
+    }
+    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("tokio");
+    match rt.block_on(run(&mut a)) {
+        Ok(code) => code,
+        Err((what, todo)) => {
+            ui::error(&what, &todo);
+            1
+        }
+    }
+}
+
+fn load(a: &Args) -> Result<Ctx, Fail> {
+    let home = config::home();
+    let cfg = Config::load(&home).map_err(|e| fail(format!("The config file is not valid: {e}"), "Fix it, or delete it and run uvsign again."))?;
+    let mut ctx = Ctx::new(cfg, home, a.tor);
+    ctx.interactive = true;
+    Ok(ctx)
+}
+
+async fn run(a: &mut Args) -> Result<i32, Fail> {
+    let cmd = if a.rest.is_empty() { String::new() } else { a.rest.remove(0) };
+    match cmd.as_str() {
+        "" => {
+            let home = config::home();
+            let first = !home.join("config.toml").exists();
+            if first && std::io::IsTerminal::is_terminal(&std::io::stdin()) && std::io::IsTerminal::is_terminal(&std::io::stdout()) {
+                setup::wizard(&home).await.map_err(|e| fail(e, "Run uvsign again to restart the setup."))?;
+            } else {
+                print!("{HELP}");
+            }
+            Ok(0)
+        }
+        "serve" => {
+            let mut ctx = load(a)?;
+            ctx.interactive = false;
+            if ctx.tor {
+                tor_check(&ctx).await?;
+            }
+            mcp::serve(Arc::new(ctx)).await.map_err(|e| fail(e, ""))?;
+            Ok(0)
+        }
+        "setup" => {
+            let ctx = load(a)?;
+            if a.flag("--wizard") {
+                setup::wizard(&ctx.home).await.map_err(|e| fail(e, "Run uvsign setup --wizard again."))?;
+            } else {
+                setup::print_blocks(&ctx, a.json);
+            }
+            Ok(0)
+        }
+        "status" => status(&load(a)?, a.json).await,
+        "verify" => verify_cmd(a),
+        "keystore" => {
+            let ctx = load(a)?;
+            let mut cfg = ctx.cfg.clone();
+            let import = match a.rest.first().map(String::as_str) {
+                Some("new") => false,
+                Some("import") => true,
+                _ => return Err(fail("Say which: uvsign keystore new, or uvsign keystore import.", "")),
+            };
+            if ctx.home.join("keystore.json").exists() {
+                return Err(fail(format!("{} already exists.", ctx.home.join("keystore.json").display()), "Move it away first if you want a new one."));
+            }
+            let addr = setup::keystore_flow(&mut cfg, &ctx.home, Some(import)).map_err(|e| fail(e, ""))?;
+            cfg.save(&ctx.home).map_err(|e| fail(format!("Could not save the config: {e}"), ""))?;
+            println!("{}", ui::ok_line(&format!("Keystore ready · {addr}")));
+            Ok(0)
+        }
+        "agent-key" => {
+            let ctx = load(a)?;
+            let unpriced = a.flag("--allow-unpriced");
+            match a.rest.first().map(String::as_str) {
+                Some("new") => {
+                    let addr = ops::agent_key_new(&ctx).map_err(|r| fail(r.reason, ""))?;
+                    ops::set_agent_unpriced(&ctx, unpriced).map_err(|r| fail(r.reason, ""))?;
+                    if unpriced && !a.json {
+                        println!("{}", ui::warn_line("Unpriced swaps allowed: budgets you sign from now on let the agent swap pairs no Chainlink feed prices."));
+                    }
+                    if a.json {
+                        println!("{}", json!({"agentKey": addr}));
+                    } else {
+                        println!("{}", ui::ok_line(&format!("Agent key {addr}")));
+                        println!("  {}", ui::dim("Fund it with a little native coin for gas. Ask your agent to set up a budget (limits_build, then sign_limits)."));
+                        println!("  {}", ui::dim(crate::limits::MAX_LOSS));
+                    }
+                }
+                Some("unpriced") => {
+                    let on = match a.rest.get(1).map(String::as_str) {
+                        Some("on") => true,
+                        Some("off") => false,
+                        _ => return Err(fail("Say on or off.", "uvsign agent-key unpriced on|off")),
+                    };
+                    ops::set_agent_unpriced(&ctx, on).map_err(|r| fail(r.reason, ""))?;
+                    println!("{}", if on { ui::warn_line("Unpriced swaps allowed for budgets you sign from now on.") } else { ui::ok_line("Unpriced swaps refused for budgets you sign from now on.") });
+                }
+                Some("show") | None => match ops::agent_address(&ctx) {
+                    Some(addr) => println!("{addr}"),
+                    None => return Err(fail("There is no agent key yet.", "Create one with: uvsign agent-key new")),
+                },
+                _ => return Err(fail("Unknown agent-key command.", "Use: uvsign agent-key new [--allow-unpriced] | show | unpriced on|off")),
+            }
+            Ok(0)
+        }
+        "burner" => burner(a).await,
+        other => Err(fail(format!("Unknown command: {other}"), "See uvsign --help.")),
+    }
+}
+
+async fn tor_check(ctx: &Ctx) -> Result<(), Fail> {
+    if let Some(p) = ctx.tor_problem() {
+        return Err(fail(format!("Tor mode refused: {p}."), "Change signer or tor_proxy in the config, or run without --tor."));
+    }
+    let hp = ctx.cfg.tor_proxy.trim_start_matches("socks5h://").to_string();
+    tokio::net::TcpStream::connect(&hp).await.map_err(|_| fail(format!("Tor is not reachable at {}.", ctx.cfg.tor_proxy), "Start Tor (e.g. `brew services start tor` / `sudo systemctl start tor`) and try again."))?;
+    ctx.server_url().map_err(|e| fail(e, "Set onion_url in the config."))?;
+    Ok(())
+}
+
+async fn status(ctx: &Ctx, as_json: bool) -> Result<i32, Fail> {
+    let mut out = json!({});
+    let quiet = as_json;
+    let say = |s: String| {
+        if !quiet {
+            println!("{s}");
+        }
+    };
+    if !quiet {
+        println!("{} {}\n", ui::accent("uvsign status"), ui::dim(&format!("· {}", ctx.home.join("config.toml").display())));
+    }
+    let url = ctx.server_url();
+    let sp = (!quiet).then(|| ui::Spinner::start("Connecting to uvmcp"));
+    let t0 = Instant::now();
+    let uvsign = mcp::Uvsign::new(Arc::new(ctx.clone()));
+    let tools = uvsign.tools().await;
+    let remote = tools.len().saturating_sub(mcp::LOCAL_TOOLS.len());
+    let ms = t0.elapsed().as_millis();
+    let shown = url.clone().unwrap_or_default();
+    if let Some(sp) = sp {
+        if remote > 0 {
+            sp.ok(&format!("uvmcp      {} {}", shown, ui::dim(&format!("· {remote} tools · {ms} ms{}", if ctx.tor { " · via Tor" } else { "" }))));
+        } else {
+            sp.fail(&format!("uvmcp      {} {}", shown, ui::dim("· not reachable (local tools still work)")));
+        }
+    }
+    out["server"] = json!({"url": shown, "reachable": remote > 0, "tools": remote, "ms": ms, "tor": ctx.tor});
+    let mut chains_out = vec![];
+    for c in chains::CHAINS {
+        let chain = ctx.chain(c.id).unwrap();
+        let rpc = ctx.rpc(&chain);
+        let sp = (!quiet).then(|| ui::Spinner::start(&format!("Checking {}", chain.name)));
+        let id = rpc.chain_id().await.ok();
+        let router = if chain.router.is_zero() { "router not set: every swap is refused".to_string() } else { format!("router {} pinned ✓", short(chain.router)) };
+        let line = format!("{:<10} {}", chain.name, ui::dim(&format!("· rpc {} · {router}", if id == Some(chain.id) { "ok" } else { "unreachable or wrong chain" })));
+        if let Some(sp) = sp {
+            if id != Some(chain.id) || chain.router.is_zero() { sp.fail(&line) } else { sp.ok(&line) }
+        }
+        chains_out.push(json!({"chainId": chain.id, "name": chain.name, "rpcOk": id == Some(chain.id), "router": chain.router, "routerSet": !chain.router.is_zero()}));
+    }
+    out["chains"] = json!(chains_out);
+    let signer = format!("{:?}", ctx.cfg.signer).to_lowercase();
+    match ctx.user() {
+        Some(a) => say(ui::ok_line(&format!("Signer     {signer} {}", ui::dim(&format!("· {a}"))))),
+        None => say(ui::fail_line(&format!("Signer     {signer} {}", ui::dim("· no address set; run uvsign")))),
+    }
+    out["signer"] = json!({"kind": ctx.cfg.signer, "address": ctx.user()});
+    let t = ops::now();
+    let agent = ops::agent_address(ctx);
+    let dels: Vec<_> = ops::delegations(ctx).into_iter().filter(|d| d.expiry > t).collect();
+    if let Some(a) = agent {
+        say(ui::ok_line(&format!("Agent key  {a} {}", ui::dim(&format!("· {} active budget(s)", dels.len())))));
+        for d in &dels {
+            say(format!("           {} {}", ui::dim(&short_hash(&d.hash.to_string())), ui::dim(&format!("· chain {} · expires in {}", d.chain_id, ui::until(d.expiry, t)))));
+        }
+    }
+    out["agentKey"] = json!({"address": agent, "budgets": dels.iter().map(|d| json!({"chainId": d.chain_id, "hash": d.hash, "expires": d.expiry})).collect::<Vec<_>>()});
+    ops::reconcile_burners(ctx).await;
+    ops::reconcile_disables(ctx).await;
+    let open: Vec<_> = ops::burners(ctx).into_iter().filter(|b| !b.closed).collect();
+    let mut bs = vec![];
+    for b in &open {
+        let v = ops::burner_view(ctx, b).await;
+        say(format!(
+            "{} Burner     {} {}",
+            if b.expires > t { ui::accent("✓") } else { ui::accent("!") },
+            b.address,
+            ui::dim(&format!("· {} · {} · expires in {}", v["chain"].as_str().unwrap_or(""), v["balances"].as_array().map(|x| x.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", ")).unwrap_or_default(), ui::until(b.expires, t)))
+        ));
+        bs.push(v);
+    }
+    if open.is_empty() {
+        say(ui::dim("  No open burners."));
+    }
+    out["burners"] = json!(bs);
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&out).unwrap());
+    }
+    Ok(0)
+}
+
+fn short(a: Address) -> String {
+    let s = a.to_string();
+    format!("{}…{}", &s[..6], &s[s.len() - 4..])
+}
+
+fn short_hash(s: &str) -> String {
+    format!("{}…{}", &s[..10], &s[s.len() - 6..])
+}
+
+fn verify_cmd(a: &mut Args) -> Result<i32, Fail> {
+    let from = a.value("--from").map(|s| s.parse::<Address>()).transpose().map_err(|_| fail("--from is not an address.", ""))?;
+    let sell = a.value("--sell");
+    let amount = a.value("--amount");
+    let buy = a.value("--buy");
+    let min_out = a.value("--min-out");
+    let chain_flag = a.value("--chain").map(|c| c.parse::<u64>()).transpose().map_err(|_| fail("--chain is not a chain id.", ""))?;
+    let router = a.value("--router").map(|c| c.parse::<Address>()).transpose().map_err(|_| fail("--router is not an address.", ""))?;
+    let src = a.rest.first().cloned().ok_or_else(|| fail("Give a file with the transaction JSON, or - for stdin.", "Example: uvsign verify swap.json --from 0xYOU --sell 0x… --amount 1000000 --buy native"))?;
+    let mut text = String::new();
+    if src == "-" {
+        std::io::stdin().read_to_string(&mut text).map_err(|_| fail("Could not read stdin.", ""))?;
+    } else {
+        text = std::fs::read_to_string(&src).map_err(|_| fail(format!("Could not read {src}."), "Check the path."))?;
+    }
+    let v: Value = serde_json::from_str(&text).map_err(|_| fail("That is not JSON.", "Pass one transaction object, or swap_build's whole answer."))?;
+    let txs: Vec<Value> = match v.get("transactions").and_then(Value::as_array) {
+        Some(l) => l.clone(),
+        None => vec![v.clone()],
+    };
+    let req = match (sell, amount, buy) {
+        (Some(s), Some(m), Some(b)) => Some(verify::parse_request(&json!({"sellToken": s, "sellAmount": m, "buyToken": b, "minBuyAmount": min_out})).map_err(|r| fail(r.reason, ""))?),
+        (None, None, None) => None,
+        _ => return Err(fail("--sell, --amount and --buy go together.", "")),
+    };
+    let home = config::home();
+    let cfg = Config::load(&home).unwrap_or_default();
+    let mut ctx = Ctx::new(cfg, home, false);
+    let t = ops::now();
+    let mut all_ok = true;
+    let mut results = vec![];
+    for (i, tv) in txs.iter().enumerate() {
+        let title = format!("Transaction {} of {}", i + 1, txs.len());
+        let r = (|| {
+            let tx = verify::parse_tx(tv, chain_flag)?;
+            if let Some(r) = router {
+                ctx.cfg.routers.insert(tx.chain_id.to_string(), r);
+            }
+            let chain = ctx.chain(tx.chain_id)?;
+            let action = match from {
+                Some(f) => verify::check(&chain, &tx, Role::Main { user: f }, req.as_ref(), t)?,
+                None => {
+                    let act = verify::decode(&chain, &tx, t)?;
+                    if let (Action::Swap(s), Some(r)) = (&act, &req) {
+                        verify::matches_request(&chain, s, r)?;
+                    }
+                    act
+                }
+            };
+            let me = from.unwrap_or(Address::ZERO);
+            let rows = verify::describe(&chain, &action, me, &|a| chain.decimals(a));
+            let role = Role::Main { user: me };
+            let mut checks: Vec<String> = verify::passed(&action, &role, req.as_ref()).into_iter().map(String::from).collect();
+            let mut warns = vec![];
+            if from.is_none() {
+                checks.retain(|c| !c.starts_with("recipient"));
+                warns.push("recipient not checked: pass --from <your address>".to_string());
+            }
+            if req.is_none() && matches!(action, Action::Swap(_)) {
+                warns.push("amounts not compared with a request: pass --sell --amount --buy".to_string());
+            }
+            Ok::<_, verify::Refusal>((rows, checks, warns))
+        })();
+        match r {
+            Ok((rows, checks, warns)) => {
+                if a.json {
+                    results.push(json!({"ok": true, "summary": rows, "checks": checks, "warnings": warns}));
+                } else {
+                    let mut lines = ui::rows(&rows);
+                    lines.push(String::new());
+                    lines.extend(checks.iter().map(|c| ui::ok_line(c)));
+                    lines.extend(warns.iter().map(|w| ui::warn_line(w)));
+                    print!("{}", ui::boxed(&title, &lines));
+                }
+            }
+            Err(r) => {
+                all_ok = false;
+                if a.json {
+                    results.push(json!({"ok": false, "code": r.code, "reason": format!("not signed: {}", r.reason)}));
+                } else {
+                    print!("{}", ui::boxed(&title, &[ui::fail_line(&format!("not signed: {}", r.reason)), ui::dim(&format!("  {}", r.code))]));
+                }
+            }
+        }
+    }
+    if a.json {
+        println!("{}", serde_json::to_string_pretty(&json!({"ok": all_ok, "transactions": results})).unwrap());
+    }
+    Ok(if all_ok { 0 } else { 1 })
+}
+
+async fn burner(a: &mut Args) -> Result<i32, Fail> {
+    let ctx = load(a)?;
+    let sub = if a.rest.is_empty() { "list".to_string() } else { a.rest.remove(0) };
+    // Expired burners are swept whenever uvsign runs a burner command.
+    let closed = ops::close_expired(&ctx).await;
+    for c in &closed {
+        if !a.json {
+            print_close(c);
+        }
+    }
+    match sub.as_str() {
+        "new" => {
+            let fund = a.values("--fund", 2).ok_or_else(|| fail("Say how much to fund.", "Example: uvsign burner new --fund 50 USDC --expires 24h"))?;
+            let chain_id = a.value("--chain").map(|c| c.parse::<u64>()).transpose().map_err(|_| fail("--chain is not a chain id.", "Use 8453 (Base) or 56 (BNB Chain)."))?.unwrap_or(8453);
+            let chain = ctx.chain(chain_id).map_err(|r| fail(r.reason, "Use 8453 (Base) or 56 (BNB Chain)."))?;
+            let token = if fund[1].eq_ignore_ascii_case(chain.native_symbol) || fund[1].eq_ignore_ascii_case("native") {
+                NATIVE
+            } else if let Some(t) = chain.token_by_symbol(&fund[1]) {
+                t.address
+            } else {
+                fund[1].parse::<Address>().map_err(|_| fail(format!("{} is not a token uvsign knows on {}.", fund[1], chain.name), "Use a symbol (USDC, WETH, …) or a token address."))?
+            };
+            let dec = match token {
+                NATIVE => Some(18),
+                t => chain.decimals(t),
+            };
+            let dec = match dec {
+                Some(d) => d,
+                None => ctx.rpc(&chain).decimals(token).await.ok_or_else(|| fail("Could not read that token's decimals.", "Check the address and your RPC."))?,
+            };
+            let amount = verify::parse_amount(&fund[0], dec).filter(|x| !x.is_zero()).ok_or_else(|| fail(format!("{} is not an amount.", fund[0]), "Example: 50 or 0.25"))?;
+            let gas = match a.value("--gas") {
+                Some(g) => verify::parse_amount(&g, 18).ok_or_else(|| fail("--gas is not an amount.", "Example: --gas 0.002"))?,
+                None => U256::from(chain.default_burner_gas),
+            };
+            let dur = match a.value("--expires") {
+                Some(d) => ops::parse_duration(&d).ok_or_else(|| fail("--expires is not a duration.", "Examples: 30m, 24h, 7d"))?,
+                None => 86_400,
+            };
+            if dur > ops::MAX_BURNER_SECS {
+                return Err(fail("A burner can live at most 30 days.", "Use a shorter --expires."));
+            }
+            let allow_unpriced = a.flag("--allow-unpriced");
+            let plan = ops::BurnerPlan { chain, token, amount, gas, expires: ops::now() + dur, allow_unpriced };
+            let r = ops::burner_new(&ctx, plan).await.map_err(|r| fail(format!("No burner: {}.", r.reason), "Nothing was moved unless the summary above says so."))?;
+            if a.json {
+                println!("{}", serde_json::to_string_pretty(&r).unwrap());
+            } else {
+                if r["status"] != "funded" {
+                    println!("{}", ui::warn_line(&format!("Burner {}: its key is kept.", r["burner"].as_str().unwrap_or(""))));
+                    println!("  {}", ui::dim(r["next"].as_str().unwrap_or("")));
+                } else {
+                    println!("{}", ui::ok_line(&format!("Burner {} funded with {}", r["burner"].as_str().unwrap_or(""), r["funded"].as_str().unwrap_or(""))));
+                    println!("  {}", ui::dim(&format!("Expires {}. Your agent can now use it as the taker in uvmcp_swap_build.", ui::utc(r["expires"].as_u64().unwrap_or(0)))));
+                }
+            }
+            Ok(0)
+        }
+        "list" => {
+            let t = ops::now();
+            let mut rows = vec![];
+            for b in ops::burners(&ctx) {
+                rows.push(ops::burner_view(&ctx, &b).await);
+            }
+            if a.json {
+                println!("{}", serde_json::to_string_pretty(&rows).unwrap());
+                return Ok(0);
+            }
+            if rows.is_empty() {
+                println!("{}", ui::dim("No burners. Create one: uvsign burner new --fund 50 USDC --expires 24h"));
+            }
+            for r in rows {
+                let closed = r["closed"].as_bool().unwrap_or(false);
+                let exp = r["expires"].as_u64().unwrap_or(0);
+                let lines = ui::rows(&[
+                    ("Chain".into(), r["chain"].as_str().unwrap_or("").into()),
+                    ("Funder".into(), format!("{} (you)", r["funder"].as_str().unwrap_or(""))),
+                    ("Balances".into(), r["balances"].as_array().map(|x| x.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", ")).unwrap_or_default()),
+                    ("Expires".into(), if closed { "closed".into() } else { format!("{} (in {})", ui::utc(exp), ui::until(exp, t)) }),
+                    ("Funded".into(), if r["pendingFunding"] == true { format!("{} (not seen on chain yet)", r["funded"].as_str().unwrap_or("")) } else { r["funded"].as_str().unwrap_or("").into() }),
+                ]);
+                print!("{}", ui::boxed(&format!("burner {}", r["address"].as_str().unwrap_or("")), &lines));
+            }
+            Ok(0)
+        }
+        "close" => {
+            let targets: Vec<Address> = match a.rest.first() {
+                Some(s) => vec![s.parse().map_err(|_| fail("That is not an address.", "uvsign burner list shows your burners."))?],
+                None => ops::burners(&ctx).into_iter().filter(|b| !b.closed).map(|b| b.address).collect(),
+            };
+            if targets.is_empty() {
+                println!("{}", ui::dim("No open burners."));
+            }
+            for t in targets {
+                let sp = (!a.json).then(|| ui::Spinner::start(&format!("Sweeping {t} back to the funder")));
+                let r = ops::burner_close(&ctx, t).await.unwrap_or_else(|r| r.json());
+                drop(sp);
+                if a.json {
+                    println!("{}", serde_json::to_string_pretty(&r).unwrap());
+                } else {
+                    print_close(&r);
+                }
+            }
+            Ok(0)
+        }
+        "sweep" => {
+            let token = a.rest.first().ok_or_else(|| fail("Say which token to sweep.", "uvsign burner sweep <token address> [--burner <address>]"))?;
+            let token: Address = token.parse().map_err(|_| fail("That is not a token address.", "uvsign burner sweep <token address> [--burner <address>]"))?;
+            let open: Vec<Address> = ops::burners(&ctx).into_iter().filter(|b| !b.closed).map(|b| b.address).collect();
+            let burner = match a.value("--burner") {
+                Some(b) => b.parse().map_err(|_| fail("--burner is not an address.", ""))?,
+                None if open.len() == 1 => open[0],
+                None => return Err(fail("More than one burner is open.", "Say which with --burner <address>.")),
+            };
+            let r = ops::burner_sweep(&ctx, burner, token).await.unwrap_or_else(|r| r.json());
+            if a.json {
+                println!("{}", serde_json::to_string_pretty(&r).unwrap());
+            } else {
+                print_close(&r);
+            }
+            Ok(0)
+        }
+        other => Err(fail(format!("Unknown burner command: {other}"), "Use: uvsign burner new | list | sweep | close")),
+    }
+}
+
+fn print_close(r: &Value) {
+    if r.get("status").and_then(Value::as_str) == Some("refused") {
+        println!("{}", ui::fail_line(r["reason"].as_str().unwrap_or("")));
+        return;
+    }
+    let mut lines = vec![];
+    for x in r["returned"].as_array().into_iter().flatten() {
+        let s = x["status"].as_str().unwrap_or("");
+        let l = format!("{} → {}", x["amount"].as_str().unwrap_or(""), r["funder"].as_str().unwrap_or(""));
+        lines.push(if s == "returned" { ui::ok_line(&l) } else { ui::fail_line(&format!("{l} ({s})")) });
+    }
+    if lines.is_empty() {
+        lines.push(ui::dim("Nothing to return."));
+    }
+    lines.push(ui::dim(&format!("status: {}", r["status"].as_str().unwrap_or(""))));
+    let title = if r.get("status").is_some() { "closed" } else { "swept" };
+    print!("{}", ui::boxed(&format!("burner {} {title}", r["burner"].as_str().unwrap_or("")), &lines));
+}
