@@ -1,6 +1,6 @@
 # uvsign
 
-uvsign is a local signer for [uvmcp](https://mcp.uvstack.xyz), a hosted MCP server that gives AI agents
+uvsign is a local signer for [uvmcp](https://uvstack.xyz/mcp/), a hosted MCP server that gives AI agents
 swap and wallet tools. uvmcp only ever returns unsigned transactions. MCP clients such as Claude Desktop,
 Claude Code and Cursor cannot sign, and you should not hand an agent your key, so something on your own
 machine has to sign. That is uvsign.
@@ -72,17 +72,11 @@ cargo install --locked --path . --no-default-features    # no hardware wallets
 Ledger support on Linux needs the libudev headers (`libudev-dev` on Debian and Ubuntu, `systemd-devel`
 on Fedora).
 
-### Checking a release binary
+### Checking a build
 
-Each release comes with `SHA256SUMS`. After downloading:
-
-```sh
-sha256sum -c SHA256SUMS --ignore-missing      # macOS: shasum -a 256 -c SHA256SUMS
-```
-
-To check that a binary was built from this source, rebuild it and compare the hash. Release binaries
-are built from a clean checkout of the release tag, inside the official Rust image for the pinned
-toolchain, with paths remapped so the build directory does not end up in the binary:
+There are no binary releases yet; build from source. To check that a build matches this source,
+rebuild it in the official Rust image for the pinned toolchain and compare hashes. Paths are remapped
+so the build directory does not end up in the binary:
 
 ```sh
 git checkout v0.1.0
@@ -94,8 +88,8 @@ podman run --rm -v "$PWD":/src:ro,z -w /build docker.io/library/rust:1.97.1-slim
   sha256sum target/release/uvsign'
 ```
 
-The hash it prints should equal the one for the Linux x86_64 binary in `SHA256SUMS`. Docker works the
-same way as podman here.
+Binary releases will come with `SHA256SUMS` from the public release on. Docker works the same way as
+podman here.
 
 ## Setup
 
@@ -376,7 +370,8 @@ Names are resolved through Tor as well (`socks5h`).
 1. Install and start Tor, for example `sudo apt install tor` or `brew install tor && brew services start tor`.
    It listens on 127.0.0.1:9050. Tor Browser uses 9150; set `tor_proxy = "socks5h://127.0.0.1:9150"`
    in that case.
-2. Set `onion_url` in the config to uvmcp's onion address.
+2. Set `onion_url` in the config to uvmcp's onion address:
+   `http://2eenvkcyb2j2hdlkyicleim4l3lln3dsqlqq3yarvkdrb3prnrwhbcyd.onion/mcp`.
 3. Use `serve --tor` in your MCP client's config. The setup does this if you answer yes to Tor.
 
 uvsign does not start in Tor mode if the proxy is unreachable, is not a `socks5h://` URL, or no onion
@@ -446,7 +441,7 @@ cargo clippy --all-targets
 
 `tests/verify.rs` covers the decoder and policy checks, including malicious variants. `tests/confirm.rs`
 covers the confirm page's token, session, Host and Origin checks. `tests/proxy.rs` runs the proxy against
-a stub uvmcp server. `tests/audit.rs` holds one regression test per finding of the November 2026 audit.
+a stub uvmcp server. `tests/audit.rs` holds one regression test per finding of the November 2026 internal review.
 `tests/chain.rs` runs on anvil: burners, the price floor and sequencer check, the
 keystore flow through the page, an unset router, and budget mode against the real Delegation Framework
 bytecode. `wallet_page_e2e` is a manual test for a real browser.

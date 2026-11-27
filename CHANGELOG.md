@@ -1,8 +1,8 @@
 # Changelog
 
-## 0.1.0 (unreleased)
+## 0.1.0 beta (2026-11-27)
 
-First release.
+First release. Source only; signing stays off until the UvRouter addresses ship with the public release.
 
 - Local MCP server that passes uvmcp's tools through and adds `sign_and_send`, `sign_limits`,
   `confirm_status`, `wallet_info` and `burner_close`.
@@ -14,7 +14,7 @@ First release.
 - Chainlink price floor for swaps, with the L2 sequencer check on Base.
 - `--tor`, `verify`, `status`, `setup` and a first-run wizard.
 
-Fixes from the pre-release audit (2026-11-27), each with a regression test in `tests/audit.rs`:
+Fixes from the pre-release internal review (2026-11-27), each with a regression test in `tests/audit.rs`:
 
 - Budget mode reads the UvRouter allowance of every budgeted token, requires its budget approval, refuses
   when an allowance is already above the budget, and refuses main-wallet approvals that would raise a

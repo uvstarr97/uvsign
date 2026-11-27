@@ -6,8 +6,8 @@ uvsign signs transactions, so we treat bugs in it seriously.
 
 Please report privately, not in a public issue:
 
+- GitHub: [report a vulnerability](https://github.com/uvstarr97/uvsign/security/advisories/new) (private)
 - X: direct message to [@uvstack](https://x.com/uvstack)
-- Telegram: [t.me/uvstack](https://t.me/uvstack)
 
 Say what you found and how to reproduce it. We will answer within a few days, keep you posted while we
 fix it, and credit you in the changelog if you want.
