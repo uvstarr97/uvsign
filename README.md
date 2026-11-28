@@ -79,7 +79,7 @@ rebuild it in the official Rust image for the pinned toolchain and compare hashe
 so the build directory does not end up in the binary:
 
 ```sh
-git checkout v0.1.0
+git checkout v0.1.1
 podman run --rm -v "$PWD":/src:ro,z -w /build docker.io/library/rust:1.97.1-slim-bookworm sh -euc '
   apt-get update -qq && apt-get install -y -qq libudev-dev pkg-config >/dev/null
   cp -r /src/. /build
@@ -264,7 +264,7 @@ you type the password on the page; you get three tries.
 | Wallet | Swaps | Fund a burner | Budget mode |
 |---|---|---|---|
 | Keystore | ✓ on anvil, through the page | ✓ on anvil | ✓ on anvil with the real Delegation Framework bytecode |
-| Ledger | ○ | ○ | ? the Ethereum app signs EIP-7702 authorizations only for contracts Ledger allows |
+| Ledger | ○ | ✓ on BNB Chain with a real device | ? the Ethereum app signs EIP-7702 authorizations only for contracts Ledger allows |
 | Trezor | ○ (builds) | ○ | ✗ the Trezor signer cannot sign typed data or 7702 authorizations |
 | MetaMask | ✓ page flow with a stand-in EIP-6963 wallet in Chromium; ○ real extension | ○ | ○ if the account is already a MetaMask smart account |
 | Rabby, Rainbow, Frame | ○ | ○ | ? |
@@ -420,7 +420,7 @@ by a tool. Key files, the config file and its directory are readable only by you
 
 ## Status
 
-v0.1.0 is a beta. Signing needs the UvRouter addresses, which ship with the public release. Until then
+v0.1.1 is a beta. Signing needs the UvRouter addresses, which ship with the public release. Until then
 the addresses in `src/chains.rs` are zero and uvsign only checks and proxies: `verify`, `status` and the
 uvmcp tools work, and every swap, approval, burner and budget is refused. (You can set addresses in the
 config's `[routers]` table for testing; every page then says the router comes from your config.)

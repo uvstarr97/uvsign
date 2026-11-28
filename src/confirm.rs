@@ -134,7 +134,8 @@ fn page(st: &St, body: String, script: Option<String>) -> Response {
             (header::CONTENT_TYPE, "text/html; charset=utf-8".to_string()),
             (header::CONTENT_SECURITY_POLICY, csp),
             (header::X_FRAME_OPTIONS, "DENY".into()),
-            (header::REFERRER_POLICY, "no-referrer".into()),
+            // same-origin, not no-referrer: no-referrer makes browsers send Origin: null on the approve POST.
+            (header::REFERRER_POLICY, "same-origin".into()),
             (header::CACHE_CONTROL, "no-store".into()),
             (header::X_CONTENT_TYPE_OPTIONS, "nosniff".into()),
         ],
