@@ -14,7 +14,7 @@ uvsign · the local signer for uvmcp
 Examples
   uvsign                                  guided setup (first run)
   uvsign status                           connection, chains, wallets
-  uvsign verify swap.json --from 0xYOU    decode and check a transaction, offline
+  uvsign verify swap.json --from 0xYOU    decode and check a transaction (reads your RPC)
   uvsign burner new --fund 50 USDC --expires 24h
   uvsign burner list
   uvsign agent-key new                    key for budget mode
@@ -150,7 +150,7 @@ async fn run(a: &mut Args) -> Result<i32, Fail> {
             Ok(0)
         }
         "status" => status(&load(a)?, a.json).await,
-        "verify" => verify_cmd(a),
+        "verify" => verify_cmd(a).await,
         "keystore" => {
             let ctx = load(a)?;
             let mut cfg = ctx.cfg.clone();
@@ -182,7 +182,7 @@ async fn run(a: &mut Args) -> Result<i32, Fail> {
                     } else {
                         println!("{}", ui::ok_line(&format!("Agent key {addr}")));
                         println!("  {}", ui::dim("Fund it with a little native coin for gas. Ask your agent to set up a budget (limits_build, then sign_limits)."));
-                        println!("  {}", ui::dim(crate::limits::MAX_LOSS));
+                        println!("  {}", ui::dim(&format!("On Base: {}", crate::limits::MAX_LOSS_ENFORCED)));
                     }
                 }
                 Some("unpriced") => {
@@ -307,7 +307,40 @@ fn short_hash(s: &str) -> String {
     format!("{}…{}", &s[..10], &s[s.len() - 6..])
 }
 
-fn verify_cmd(a: &mut Args) -> Result<i32, Fail> {
+/// `uvsign verify`'s on-chain checks for one decoded transaction, as signing runs them.
+async fn online(ctx: &Ctx, chain: &chains::Chain, action: &Action, from: Option<Address>) -> Result<(Vec<String>, Vec<String>), verify::Refusal> {
+    let rpc = ctx.rpc(chain);
+    ops::check_rpc(&rpc, chain).await?;
+    let (mut checks, mut warns) = (vec!["your RPC is on this chain".to_string()], vec![]);
+    let to_router = match action {
+        Action::Swap(_) | Action::Redeem { .. } => true,
+        Action::Approve { spender, amount, .. } => *spender == chain.router && !amount.is_zero(),
+        _ => false,
+    };
+    if to_router {
+        ops::check_router(&rpc, chain).await?;
+        if chain.router_code.is_some() {
+            checks.push("UvRouter is the verified code".into());
+        }
+    }
+    if matches!(action, Action::Redeem { .. } | Action::Disable { .. }) {
+        ops::check_df(&rpc, chain).await?;
+        checks.push("Delegation Framework contracts are the verified code".into());
+    }
+    if let Action::Swap(s) | Action::Redeem { swap: s, .. } = action {
+        let p = crate::price::assess(&rpc, chain, s, ctx.cfg.price_tolerance_bps, &crate::price::Who::Main { max_usd: ctx.cfg.unpriced_max_usd, allow_unpriced: false }, ops::now()).await?;
+        checks.extend(p.checks);
+        warns.extend(p.warnings);
+    }
+    if let (Some(user), Action::Approve { token, amount, .. }) = (from, action) {
+        if !amount.is_zero() && rpc.token_balance(*token, user).await.map_or(true, |b| *amount > b) {
+            warns.push("the approval is for MORE than your current balance of this token (or the balance could not be read)".into());
+        }
+    }
+    Ok((checks, warns))
+}
+
+async fn verify_cmd(a: &mut Args) -> Result<i32, Fail> {
     let from = a.value("--from").map(|s| s.parse::<Address>()).transpose().map_err(|_| fail("--from is not an address.", ""))?;
     let sell = a.value("--sell");
     let amount = a.value("--amount");
@@ -368,8 +401,22 @@ fn verify_cmd(a: &mut Args) -> Result<i32, Fail> {
             if req.is_none() && matches!(action, Action::Swap(_)) {
                 warns.push("amounts not compared with a request: pass --sell --amount --buy".to_string());
             }
-            Ok::<_, verify::Refusal>((rows, checks, warns))
+            Ok::<_, verify::Refusal>((rows, checks, warns, action, chain))
         })();
+        // L3: the same on-chain checks as signing (RPC chain id, UvRouter's
+        // code, Delegation Framework code, Chainlink and uvsign's own quote).
+        // Anything that cannot be checked fails the run.
+        let r = match r {
+            Ok((rows, mut checks, mut warns, action, chain)) => match online(&ctx, &chain, &action, from).await {
+                Ok((c, w)) => {
+                    checks.extend(c);
+                    warns.extend(w);
+                    Ok((rows, checks, warns))
+                }
+                Err(e) => Err(e),
+            },
+            Err(e) => Err(e),
+        };
         match r {
             Ok((rows, checks, warns)) => {
                 if a.json {

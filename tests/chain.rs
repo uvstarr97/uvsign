@@ -139,7 +139,14 @@ fn ctx(anvil: &Anvil) -> Ctx {
     let mut cfg = Config { address: Some(FUNDER), open_browser: false, ..Config::default() };
     cfg.rpc.insert("8453".into(), anvil.url.clone());
     cfg.routers.insert("8453".into(), ROUTER);
-    Ctx::new(cfg, home, false)
+    // Base as it was before UvRouter shipped there, so the router can be a test address.
+    let mut base = chains::BASE;
+    base.router = Address::ZERO;
+    base.router_code = None;
+    base.enforcers = None;
+    let mut ctx = Ctx::new(cfg, home, false);
+    ctx.chain_table = Some(vec![base, chains::BSC]);
+    ctx
 }
 
 /// A burner as `burner new` leaves it after funding.
@@ -256,13 +263,13 @@ async fn price_floor() {
     assert_eq!(r["code"], "UNPRICED", "{r}");
     // At the floor it passes the price check (and then fails at the chain,
     // which has no UvRouter: the point is that it got past the floor).
-    let fair = swap(burner, weth, one, usdc.address, U256::from(2_950_000_000u64));
+    let fair = swap(burner, weth, one, usdc.address, U256::from(2_980_000_000u64));
     let r = ops::sign_and_send(&ctx, &json!({"transaction": {"chainId": 8453, "from": burner, "to": ROUTER, "data": fair}, "request": req(usdc.address)})).await;
     assert_ne!(r["code"], "BELOW_PRICE_FLOOR", "{r}");
     assert_ne!(r["code"], "UNPRICED", "{r}");
     // While the L2 sequencer is down the feeds are not trusted: the same swap is unpriced.
     anvil.sequencer(false).await;
-    let fair = swap(burner, weth, one, usdc.address, U256::from(2_950_000_000u64));
+    let fair = swap(burner, weth, one, usdc.address, U256::from(2_980_000_000u64));
     let r = ops::sign_and_send(&ctx, &json!({"transaction": {"chainId": 8453, "from": burner, "to": ROUTER, "data": fair}, "request": req(usdc.address)})).await;
     assert_eq!(r["code"], "FEED_UNAVAILABLE", "{r}");
 }
@@ -446,6 +453,9 @@ async fn budget_mode_on_anvil() {
     let token = anvil.deploy(include_str!("fixtures/token.hex")).await;
     let weth = chains::BASE.wnative;
     let d = delegation(user, agent, token, weth);
+    price_token(&mut ctx, token);
+    anvil.sequencer(true).await;
+    anvil.feed(chains::BASE.token_by_symbol("USDC").unwrap().feed.unwrap().address, "USDC / USD", 1_00000000).await;
     let approve = Bytes::from(abi::approveCall { spender: ROUTER, amount: U256::from(5_000u64) }.abi_encode());
     let built = json!({
         "delegation": uvsign::limits::delegation_json(&d),
@@ -581,4 +591,19 @@ async fn burner_lifecycle() {
     assert_eq!(r["status"], "closed", "{r}");
     assert_eq!(anvil.token_balance(token, b).await, U256::ZERO);
     assert_eq!(anvil.token_balance(token, user).await, U256::from(100_000_000u64));
+}
+
+/// Launch policy (recheck #2): a pair without feeds is signed only up to
+/// $25, valued at the sell token's feed. Give a test token USDC's feed
+/// ($1 per whole token), live on anvil, so its tiny swaps into WETH (no
+/// feed here) are unpriced but of known value.
+fn price_token(ctx: &mut Ctx, token: Address) {
+    let feed = chains::BASE.token_by_symbol("USDC").unwrap().feed;
+    let mut tokens = chains::BASE.tokens.to_vec();
+    tokens.push(chains::Token { address: token, symbol: "TEST", decimals: 18, feed });
+    for c in ctx.chain_table.as_mut().unwrap().iter_mut().filter(|c| c.id == 8453) {
+        c.tokens = Box::leak(tokens.clone().into_boxed_slice());
+        // WETH stays without a feed here, so the pair is still unpriced.
+        c.native_feed = None;
+    }
 }

@@ -10,8 +10,11 @@ use alloy_primitives::{Address, Bytes, B256, U256};
 use alloy_sol_types::{SolCall, SolStruct, SolValue};
 use serde_json::{json, Value};
 
-/// UvRouter's own cap (`MAX_FEE_BPS`).
-pub const MAX_FEE_BPS: u64 = 50;
+/// The most fee uvsign signs: the 0.3% the site states (UvRouter's own
+/// `MAX_FEE_BPS` is 50).
+pub const MAX_FEE_BPS: u64 = 30;
+/// An approval this large is "unlimited" in all but name (L2).
+pub const MAX_APPROVAL: U256 = U256::from_limbs([0, 0, 1, 0]);
 pub const MAX_HOPS: usize = 4;
 pub const MAX_DEADLINE_SECS: u64 = 600;
 pub const MAX_GAS: u64 = 3_000_000;
@@ -50,7 +53,9 @@ pub const NOT_CANONICAL: Refusal = no("NOT_CANONICAL", "the calldata is not in c
 pub const WRONG_VALUE: Refusal = no("WRONG_VALUE", "the native coin sent does not match the swap");
 pub const GAS_LIMIT: Refusal = no("GAS_LIMIT", "the gas limit is above 3,000,000");
 pub const ROUTE: Refusal = no("ROUTE", "the swap's route is empty, too long, or does not end in the output token");
-pub const FEE: Refusal = no("FEE", "the swap's fee is above UvRouter's 0.5% cap");
+pub const FEE: Refusal = no("FEE", "the swap's fee is above the 0.3% uvmcp states");
+pub const HOP_TOKEN: Refusal = no("HOP_TOKEN", "the swap's route passes through a token other than the chain's allowed hop tokens (on Base: WETH, USDC, cbBTC)");
+pub const APPROVE_UNBOUNDED: Refusal = no("APPROVAL_UNBOUNDED", "the approval is for 2^128 base units or more, which is unlimited in effect");
 pub const NO_MIN_OUT: Refusal = no("NO_MIN_OUT", "the swap has no minimum output");
 pub const DEADLINE: Refusal = no("DEADLINE", "the swap's deadline is in the past or more than 10 minutes away");
 pub const UNWRAP: Refusal = no("UNWRAP", "the swap unwraps an output token that is not the wrapped native coin");
@@ -226,6 +231,13 @@ fn swap_checks(chain: &Chain, s: Swap, now: u64) -> Result<Swap, Refusal> {
     if s.fee_bps > MAX_FEE_BPS {
         return Err(FEE);
     }
+    // M1: through the built-in (pinned) UvRouter a route may pass only
+    // through the chain's hop tokens (uvmcp's own list).
+    if let Some((_, mids)) = crate::route::of_chain(chain.id).filter(|_| chain.router_code.is_some()) {
+        if s.hops[..s.hops.len() - 1].iter().any(|h| !mids.contains(&h.tokenOut)) {
+            return Err(HOP_TOKEN);
+        }
+    }
     if s.min_out.is_zero() {
         return Err(NO_MIN_OUT);
     }
@@ -348,6 +360,9 @@ pub fn decode(chain: &Chain, tx: &Tx, now: u64) -> Result<Action, Refusal> {
     if let Some(c) = canonical::<abi::approveCall>(&tx.data)? {
         if !tx.value.is_zero() {
             return Err(WRONG_VALUE);
+        }
+        if c.amount >= MAX_APPROVAL {
+            return Err(APPROVE_UNBOUNDED);
         }
         return Ok(Action::Approve { token: tx.to, spender: c.spender, amount: c.amount });
     }
@@ -556,7 +571,7 @@ pub fn passed(a: &Action, role: &Role<'_>, req: Option<&Request>) -> Vec<&'stati
         }
         v.push(if req.and_then(|r| r.min_out).is_some() { "minimum output set, at or above the agent's stated minimum" } else { "minimum output set" });
         v.push(if s.sell == NATIVE { "native value equals the amount sold" } else { "no native coin sent" });
-        v.push("fee within UvRouter's 0.5% cap");
+        v.push("fee within 0.3%");
         v.push("deadline within 10 minutes");
         v.push("no approval to unknown spenders");
     };

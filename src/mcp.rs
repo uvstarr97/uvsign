@@ -124,12 +124,13 @@ pub fn local_tools() -> Vec<Tool> {
                     "sellAmount": {"type": "string", "description": "Raw units (integer string)."},
                     "buyToken": {"type": "string", "description": "Token address, or \"native\"."},
                     "minBuyAmount": {"type": "string", "description": "Optional: the least the user accepts, raw units."}
-                }, "required": ["sellToken", "sellAmount", "buyToken"]}
+                }, "required": ["sellToken", "sellAmount", "buyToken"]},
+                "allowUnpriced": {"type": "boolean", "default": false, "description": "Your own wallet only, this one swap: sign a swap of a pair without Chainlink feeds above unpriced_max_usd ($25). The page warns the user loudly; set it only when the user explicitly asks."}
             }, "required": ["transaction"]})),
         ),
         Tool::new(
             "sign_limits",
-            "Budget mode: pass the data of uvmcp_limits_build's answer. uvsign reads the limits and the current allowances itself, shows them to the user, and the user signs them with the main wallet. Answers with status pending and an id; confirm_status then returns the signed delegation to pass to uvmcp_swap_build. The agent key can spend at most the budget (the UvRouter allowance it sets).",
+            "Budget mode: pass the data of uvmcp_limits_build's answer. uvsign reads the limits and the current allowances itself, shows them to the user, and the user signs them with the main wallet. Answers with status pending and an id; confirm_status then returns the signed delegation to pass to uvmcp_swap_build. The agent key can spend at most the budget (the UvRouter allowance it sets). On Base the limits must also carry the spend cap and price floor enforcers; each budget approval must equal its token's cap.",
             obj(json!({"type": "object", "properties": {
                 "chainId": {"type": "integer"},
                 "limits": {"type": "object", "description": "limits_build's answer: delegation, budgetTransactions, authorization."}

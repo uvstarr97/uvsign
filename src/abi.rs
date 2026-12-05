@@ -40,6 +40,21 @@ pub mod dm {
     }
 }
 
+/// UvRouter's caveat enforcers: terms are `abi.encode(Terms)`.
+pub mod uv {
+    alloy_sol_types::sol! {
+        #[derive(Debug, PartialEq, Eq)]
+        struct TokenFeed { address token; address feed; uint32 maxAge; }
+        #[derive(Debug, PartialEq, Eq)]
+        struct FloorTerms { address router; uint16 toleranceBps; TokenFeed[] tokens; address[] recipients; }
+        #[derive(Debug, PartialEq, Eq)]
+        struct TokenCap { address token; uint256 cap; }
+        #[derive(Debug, PartialEq, Eq)]
+        struct CapTerms { address router; TokenCap[] caps; }
+        function spent(address delegationManager, bytes32 delegationHash, address token) view returns (uint256);
+    }
+}
+
 /// What the delegator signs (`DELEGATION_TYPEHASH`).
 pub mod typed {
     alloy_sol_types::sol! {

@@ -152,12 +152,24 @@ fn uint(n: u64) -> Vec<u8> {
     U256::from(n).to_be_bytes::<32>().to_vec()
 }
 
+/// Base as it was before UvRouter shipped there (no built-in router, no
+/// enforcers), so these tests can point the router at a test address.
+fn unpinned_chains() -> Vec<chains::Chain> {
+    let mut b = chains::BASE;
+    b.router = Address::ZERO;
+    b.router_code = None;
+    b.enforcers = None;
+    vec![b, chains::BSC]
+}
+
 fn ctx_for(rpc_url: &str) -> Ctx {
     let home = tempfile::tempdir().unwrap().keep();
     let mut cfg = Config { address: Some(FUNDER), open_browser: false, ..Config::default() };
     cfg.rpc.insert("8453".into(), rpc_url.to_string());
     cfg.routers.insert("8453".into(), ROUTER);
-    Ctx::new(cfg, home, false)
+    let mut ctx = Ctx::new(cfg, home, false);
+    ctx.chain_table = Some(unpinned_chains());
+    ctx
 }
 
 fn with_keystore(ctx: &mut Ctx) -> Address {
@@ -680,10 +692,13 @@ fn f10_launcher_file_keeps_the_token_off_the_command_line() {
 #[tokio::test]
 async fn f11_burner_tracks_hop_and_refund_tokens_and_sweeps_any_token() {
     let anvil = anvil_or_skip!();
-    let ctx = ctx_for(&anvil.url);
+    let mut ctx = ctx_for(&anvil.url);
     let burner = make_burner(&ctx, true);
     anvil.send(json!({"from": FUNDER, "to": burner, "value": format!("{:#x}", U256::from(10u64).pow(U256::from(17)))})).await;
     let tin = anvil.deploy(include_str!("fixtures/token.hex")).await;
+    price_token(&mut ctx, tin);
+    anvil.sequencer(true).await;
+    anvil.feed(chains::BASE.token_by_symbol("USDC").unwrap().feed.unwrap().address, "USDC / USD", 1_00000000, ops::now()).await;
     let mid = anvil.deploy(include_str!("fixtures/token.hex")).await;
     let out = anvil.deploy(include_str!("fixtures/token.hex")).await;
     let mut c = abi::swapWithAllowanceCall::abi_decode(&swap(burner, tin, U256::from(10u64), out, U256::from(1u64))).unwrap();
@@ -740,7 +755,9 @@ fn f14_router_source_is_shown() {
     let ctx = {
         let mut cfg = Config::default();
         cfg.routers.insert("8453".into(), ROUTER);
-        Ctx::new(cfg, tempfile::tempdir().unwrap().keep(), false)
+        let mut ctx = Ctx::new(cfg, tempfile::tempdir().unwrap().keep(), false);
+        ctx.chain_table = Some(unpinned_chains());
+        ctx
     };
     let chain = ctx.chain(8453).unwrap();
     let user = address!("2222222222222222222222222222222222222222");
@@ -883,4 +900,16 @@ async fn n2_remote_links_are_masked() {
     assert!(text.contains("metadata:fine"));
     let local = tools.iter().find(|t| t.name == "sign_and_send").unwrap();
     assert!(local.description.is_some());
+}
+
+/// Launch policy (recheck #2): a pair without feeds is signed only up to
+/// $25, valued at the sell token's feed. Give a test token USDC's feed
+/// ($1 per whole token), live on anvil, so its tiny test swaps are priced.
+fn price_token(ctx: &mut Ctx, token: Address) {
+    let feed = chains::BASE.token_by_symbol("USDC").unwrap().feed;
+    let mut tokens = chains::BASE.tokens.to_vec();
+    tokens.push(chains::Token { address: token, symbol: "TEST", decimals: 18, feed });
+    for c in ctx.chain_table.as_mut().unwrap().iter_mut().filter(|c| c.id == 8453) {
+        c.tokens = Box::leak(tokens.clone().into_boxed_slice());
+    }
 }

@@ -15,9 +15,12 @@ const EVIL: Address = address!("6666666666666666666666666666666666666666");
 const AGENT: Address = address!("3333333333333333333333333333333333333333");
 const NOW: u64 = 1_800_000_000;
 
+/// Base with a test router and without the enforcers: the shape for chains that lack them.
 fn chain() -> Chain {
     let mut c = chains::BASE;
     c.router = ROUTER;
+    c.router_code = None;
+    c.enforcers = None;
     c
 }
 
@@ -77,7 +80,9 @@ fn wrong_router() {
 #[test]
 fn router_not_set_refuses() {
     let t = tx(ROUTER, U256::ZERO, allowance_swap(USER).abi_encode());
-    assert_eq!(verify::check(&chains::BASE, &t, Role::Main { user: USER }, Some(&req()), NOW).unwrap_err(), verify::NO_ROUTER);
+    let mut unset = chains::BASE;
+    unset.router = Address::ZERO;
+    assert_eq!(verify::check(&unset, &t, Role::Main { user: USER }, Some(&req()), NOW).unwrap_err(), verify::NO_ROUTER);
 }
 
 #[test]
@@ -88,7 +93,7 @@ fn approvals() {
     let evil = tx(usdc(), U256::ZERO, abi::approveCall { spender: EVIL, amount: U256::from(1_000_000u64) }.abi_encode());
     assert_eq!(main_check(&evil).unwrap_err(), verify::SPENDER);
     let unlimited = tx(usdc(), U256::ZERO, abi::approveCall { spender: ROUTER, amount: U256::MAX }.abi_encode());
-    assert_eq!(main_check(&unlimited).unwrap_err(), verify::APPROVE_AMOUNT);
+    assert_eq!(main_check(&unlimited).unwrap_err(), verify::APPROVE_UNBOUNDED);
     let other_token = tx(EVIL, U256::ZERO, abi::approveCall { spender: ROUTER, amount: U256::from(1u64) }.abi_encode());
     assert_eq!(main_check(&other_token).unwrap_err(), verify::APPROVE_AMOUNT);
     // A revoke is fine for any spender.
@@ -206,8 +211,10 @@ fn burner_rules() {
     let native_third = tx(EVIL, U256::from(5u64), vec![]);
     assert_eq!(burner_check(&native_third, None).unwrap_err(), verify::TRANSFER);
     // Approvals: the router only.
-    let ok = tx(usdc(), U256::ZERO, abi::approveCall { spender: ROUTER, amount: U256::MAX }.abi_encode());
+    let ok = tx(usdc(), U256::ZERO, abi::approveCall { spender: ROUTER, amount: U256::from(u128::MAX) }.abi_encode());
     assert!(burner_check(&ok, None).is_ok());
+    let unlimited = tx(usdc(), U256::ZERO, abi::approveCall { spender: ROUTER, amount: U256::MAX }.abi_encode());
+    assert_eq!(burner_check(&unlimited, None).unwrap_err(), verify::APPROVE_UNBOUNDED, "L2");
     let bad = tx(usdc(), U256::ZERO, abi::approveCall { spender: EVIL, amount: U256::from(1u64) }.abi_encode());
     assert_eq!(burner_check(&bad, None).unwrap_err(), verify::SPENDER);
     // Swaps: output to the burner itself.

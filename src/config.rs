@@ -42,8 +42,12 @@ pub struct Config {
     pub confirm_timeout_secs: u64,
     /// Open the confirm page in the default browser (otherwise the URL is printed).
     pub open_browser: bool,
-    /// How far below the Chainlink value a swap's minimum output may be.
+    /// How far below the Chainlink value, and below uvsign's own on-chain
+    /// quote, a swap's minimum output may be (default 100, at most 300 is used).
     pub price_tolerance_bps: u64,
+    /// With no price at all (no feed, no route uvsign can quote), your own
+    /// wallet still signs a swap worth up to this many USD; above, it refuses.
+    pub unpriced_max_usd: f64,
     /// How long to look for a transaction a browser wallet reported before calling it unverified.
     pub tx_seen_timeout_secs: u64,
     /// RPC per chain id; public defaults otherwise.
@@ -65,7 +69,8 @@ impl Default for Config {
             hd_index: 0,
             confirm_timeout_secs: 300,
             open_browser: true,
-            price_tolerance_bps: 300,
+            price_tolerance_bps: 100,
+            unpriced_max_usd: 25.0,
             tx_seen_timeout_secs: 90,
             rpc: BTreeMap::new(),
             routers: BTreeMap::new(),
@@ -120,20 +125,39 @@ pub struct Ctx {
     pub send_lock: std::sync::Arc<tokio::sync::Mutex<()>>,
     /// Held while a confirm page is open: one confirmation at a time.
     pub page_slot: std::sync::Arc<tokio::sync::Mutex<()>>,
+    /// Replaces the built-in chain table (tests, embedding). Never read from config.toml.
+    pub chain_table: Option<Vec<Chain>>,
 }
 
 impl Ctx {
     pub fn new(cfg: Config, home: PathBuf, tor: bool) -> Ctx {
         let http = http_client(tor.then_some(cfg.tor_proxy.as_str()));
-        Ctx { cfg, home, tor, http, interactive: false, confirm_url_sink: None, pending: Default::default(), send_lock: Default::default(), page_slot: Default::default() }
+        Ctx {
+            cfg,
+            home,
+            tor,
+            http,
+            interactive: false,
+            confirm_url_sink: None,
+            pending: Default::default(),
+            send_lock: Default::default(),
+            page_slot: Default::default(),
+            chain_table: None,
+        }
     }
 
     pub fn chain(&self, id: u64) -> Result<Chain, Refusal> {
-        let mut c = chains::chain(id).ok_or(verify::UNKNOWN_CHAIN)?;
+        let mut c = match &self.chain_table {
+            Some(t) => t.iter().copied().find(|c| c.id == id),
+            None => chains::chain(id),
+        }
+        .ok_or(verify::UNKNOWN_CHAIN)?;
+        // A built-in router is never replaced from the config.
         if c.router.is_zero() {
             if let Some(r) = self.cfg.routers.get(&id.to_string()) {
                 c.router = *r;
                 c.router_source = "from config.toml";
+                c.router_code = None;
             }
         }
         Ok(c)

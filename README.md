@@ -37,7 +37,7 @@ $ uvsign verify swap.json --router 0x5c0f…8b7C --from 0x8ba1…BA72 --sell 0x8
 │ ✓ buy token matches the agent's stated request                          │
 │ ✓ minimum output set                                                    │
 │ ✓ no native coin sent                                                   │
-│ ✓ fee within UvRouter's 0.5% cap                                        │
+│ ✓ fee within 0.3%                                                       │
 │ ✓ deadline within 10 minutes                                            │
 │ ✓ no approval to unknown spenders                                       │
 ╰─────────────────────────────────────────────────────────────────────────╯
@@ -79,7 +79,7 @@ rebuild it in the official Rust image for the pinned toolchain and compare hashe
 so the build directory does not end up in the binary:
 
 ```sh
-git checkout v0.1.1
+git checkout v0.2.0
 podman run --rm -v "$PWD":/src:ro,z -w /build docker.io/library/rust:1.97.1-slim-bookworm sh -euc '
   apt-get update -qq && apt-get install -y -qq libudev-dev pkg-config >/dev/null
   cp -r /src/. /build
@@ -159,7 +159,7 @@ RPCs and your keys:
 ```
 $ uvsign status
 ✗ uvmcp      https://mcp.uvstack.xyz/mcp · not reachable (local tools still work)
-✗ Base       · rpc ok · router not set: every swap is refused
+✓ Base       · rpc ok · router 0x0Dc5…1261 pinned ✓
 ✗ BNB Chain  · rpc ok · router not set: every swap is refused
 ✓ Signer     browser · 0x8ba1f109551bD432803012645Ac136ddd64DBA72
 ✓ Agent key  0xbB642df72ABC894EF0DbE406d1b617194FA1B35c · 0 active budget(s)
@@ -179,7 +179,8 @@ address = "0x…"               # your main wallet; every signer is checked agai
 # keystore = "/home/you/.config/uvsign/keystore.json"
 # hd_index = 0                # Ledger Live / Trezor account index
 confirm_timeout_secs = 300
-price_tolerance_bps = 300     # how far below the Chainlink value a minimum output may be
+price_tolerance_bps = 100     # how far below Chainlink and uvsign's own quote a minimum output may be (max 300)
+unpriced_max_usd = 25.0       # a pair without Chainlink feeds is signed only up to this, by any key
 
 [rpc]                         # optional; public endpoints otherwise
 "8453" = "https://mainnet.base.org"
@@ -211,7 +212,7 @@ These are the checks, all done locally:
 | Check | Refused when |
 |---|---|
 | Chain | the transaction's chain id is not the requested one, or the RPC is on another chain |
-| Contract | `to` is not the UvRouter address pinned in uvsign for that chain |
+| Contract | `to` is not the UvRouter address pinned in uvsign for that chain, or (on Base) the code at that address is not the verified UvRouter |
 | Encoding | the calldata is not a canonical `swapWithAllowance` or `swapNative` call; it must re-encode to the same bytes |
 | Recipient | the output does not go to you (for a burner, to the burner) |
 | Sell side | the token or amount differs from your request |
@@ -219,7 +220,7 @@ These are the checks, all done locally:
 | Value | the native coin sent does not match exactly |
 | Approvals | the spender is not the pinned UvRouter; the amount is more than you sell; the token is in a live agent budget |
 | Revokes | a zero approval is accepted only on a contract with an ERC-20 `allowance()` that is nonzero for that spender |
-| Limits | fee above UvRouter's 0.5% cap, an empty or long route, a deadline in the past or more than 10 minutes out, gas above 3M |
+| Limits | fee above 0.3%, a hop token other than WETH/USDC/cbBTC (Base), an approval of 2^128 or more, an empty or long route, a deadline in the past or more than 10 minutes out, gas above 3M |
 | Network fee | the base fee is above the chain's cap; the RPC's priority fee is cut to the chain's cap; an agent key or burner would pay more than its per-transaction cap |
 
 A refusal never contains text from the server, the chain or a revert. Such text could be written to
@@ -264,7 +265,7 @@ you type the password on the page; you get three tries.
 | Wallet | Swaps | Fund a burner | Budget mode |
 |---|---|---|---|
 | Keystore | ✓ on anvil, through the page | ✓ on anvil | ✓ on anvil with the real Delegation Framework bytecode |
-| Ledger | ○ | ✓ on BNB Chain with a real device | ? the Ethereum app signs EIP-7702 authorizations only for contracts Ledger allows |
+| Ledger | ○ | ○ | ? the Ethereum app signs EIP-7702 authorizations only for contracts Ledger allows |
 | Trezor | ○ (builds) | ○ | ✗ the Trezor signer cannot sign typed data or 7702 authorizations |
 | MetaMask | ✓ page flow with a stand-in EIP-6963 wallet in Chromium; ○ real extension | ○ | ○ if the account is already a MetaMask smart account |
 | Rabby, Rainbow, Frame | ○ | ○ | ? |
@@ -293,6 +294,21 @@ limits back from the delegation itself and refuses anything outside one shape: c
 limited number of swaps. Before signing it also checks that the Delegation Framework contracts on that
 chain are the expected code. You approve on the page and sign with your main wallet.
 
+On Base every budget also carries two UvRouter enforcers, and uvsign refuses a budget without exactly
+one of each:
+
+- a spend cap (UvSpendCapEnforcer): the total the agent may sell of each token over the life of the
+  limits. It must list exactly the tokens the agent may sell, at most 16, each with a cap above zero,
+  and each budget approval must equal its token's cap. The page shows each cap and what is left of it,
+  read on chain.
+- a price floor (UvPriceFloorEnforcer): each swap's minimum output must be worth at least the input
+  less the tolerance at Chainlink prices. uvsign accepts a tolerance of at most 3%, only the pinned
+  Chainlink feeds (ETH, USDC and cbBTC on Base) with their pinned maximum age, every token the agent
+  may sell or buy listed, and output to you only.
+
+Both contracts, and UvRouter itself, are checked against pinned code hashes before uvsign signs limits
+or a redemption.
+
 The budget is your ERC-20 allowance to UvRouter for each token the agent may sell, because that is what
 UvRouter can take. So uvsign reads your current allowance for each of those tokens and shows it. Every
 such token needs its budget approval in the request, and if an allowance is already above the budget
@@ -303,13 +319,18 @@ Other apps do not know about the limits, so do not approve those tokens to UvRou
 the limits first.
 
 From then on `sign_and_send` signs the agent's redemptions without asking you, as long as each one uses
-a delegation you signed, passes the checks above, and sends the output to you. MetaMask's audited
-Delegation Framework contracts enforce the limits on chain.
+a delegation you signed, passes the checks above, and sends the output to you. On Base it also reads how
+much the agent has already sold under the delegation and refuses a swap that would go past the cap.
+MetaMask's audited Delegation Framework contracts enforce the limits on chain.
 
-The budget is the most you can lose. A stolen or tricked agent key can lose all of it through a swap at
+On Base, with the cap and the floor, a stolen or tricked agent key can lose about cap × (tolerance + the
+gap between the Chainlink price and the market price), not the whole cap.
+
+On chains without these enforcers, the budget is the most you can lose. A stolen or tricked agent key can lose all of it through a swap at
 a bad price, because the agent chooses the minimum output and nothing on chain checks the price. uvsign
 refuses redemptions below the Chainlink floor, and refuses pairs without a feed unless you allowed them
-when you created the key (`uvsign agent-key new --allow-unpriced`, or `uvsign agent-key unpriced on`). A
+when you created the key (`uvsign agent-key new --allow-unpriced`, or `uvsign agent-key unpriced on`);
+even then only up to `unpriced_max_usd` ($25) per swap. A
 stolen key does not go through uvsign, though. The agent key's own network fee per transaction is capped
 too.
 
@@ -329,7 +350,15 @@ uvsign runs, and can be closed like any other.
 The burner key may only swap through the pinned UvRouter with the output going to itself, approve the
 pinned UvRouter, and send funds back to the address that funded it. Everything else is refused,
 including transfers to anyone else, other contracts, permits and EIP-7702. A swap must also clear the
-Chainlink floor; pairs without feeds are refused unless the burner was created with `--allow-unpriced`.
+Chainlink floor; pairs without feeds are refused unless the burner was created with `--allow-unpriced`,
+and even then only up to `unpriced_max_usd` ($25) per swap.
+
+**Pairs without Chainlink feeds.** Only Chainlink authorizes a swap. A pair where either token lacks a
+feed (on Base: anything but ETH/WETH, USDC and cbBTC) is signed only up to `unpriced_max_usd` ($25),
+valued at the sell token's feed (a sell token without a feed: refused), whichever key signs. uvsign's own
+on-chain quote is shown as advisory: it can refuse a minimum output below it, never approve a swap. Your
+own wallet may go above the limit for one swap: the agent passes `allowUnpriced` with that request, and
+the page warns you in capitals. Approve it only if you asked for it and checked the minimum output.
 Its network fee per transaction is capped.
 
 ```
@@ -355,9 +384,9 @@ your agent. A few cents of native coin stay behind for gas.
 |---|---|---|
 | Funds sit in | your main wallet | a separate hot wallet |
 | Limits enforced by | contracts on chain, and uvsign | uvsign only |
-| Chains | where the Delegation Framework and uvmcp's limits run (BNB Chain today) | any chain uvmcp swaps on |
+| Chains | where UvRouter and uvmcp's limits run (Base today) | any chain uvmcp swaps on |
 | Setup | an EIP-7702 upgrade, approvals, one signature | one funding approval |
-| Most you can lose | the budget | the funded amount |
+| Most you can lose | on Base about cap × (tolerance + oracle gap); elsewhere the budget | the funded amount |
 
 A budget keeps the funds in your wallet behind on-chain limits. A burner is simpler and fully separate
 from your wallet, but it is a hot key holding the funds, and anyone who gets that key file gets them.
@@ -386,14 +415,17 @@ uvsign verify tx.json --from 0xYOU [--sell TOKEN --amount N --buy TOKEN [--min-o
 some-command | uvsign verify -
 ```
 
-decodes one transaction, or every transaction in a `swap_build` answer, and runs the checks. It makes no
-network calls and signs nothing. The exit code is 1 if anything would be refused.
+decodes one transaction, or every transaction in a `swap_build` answer, and runs the same checks as
+signing: the decode and policy checks, then on your RPC the chain id, UvRouter's code hash, Chainlink and
+uvsign's own on-chain quote. It signs nothing. The exit code is 1 if anything would be refused or could
+not be checked.
 
 ## Trust model
 
-You rely on uvmcp to find a good route and price. A bad price is the one thing uvsign cannot fully
-check: it compares the minimum output with your own minimum and with Chainlink where feeds exist, and
-otherwise it is up to uvmcp's own price check and to you reading the page. You also rely on uvmcp being
+You rely on uvmcp to find a good route. You do not rely on it for the price: uvsign quotes the same
+pools itself on your RPC and checks Chainlink where both tokens have feeds, and refuses a minimum
+output more than 1% below either. Pool prices can still be pushed by someone who controls a thin
+pool; where nothing prices a swap, your wallet signs it only below $25. You also rely on uvmcp being
 up, and on its privacy policy; use `--tor` if you do not want it to see your IP address.
 
 You do not rely on uvmcp for your key, which it never sees, or for knowing what a transaction does,
@@ -420,10 +452,14 @@ by a tool. Key files, the config file and its directory are readable only by you
 
 ## Status
 
-v0.1.1 is a beta. Signing needs the UvRouter addresses, which ship with the public release. Until then
-the addresses in `src/chains.rs` are zero and uvsign only checks and proxies: `verify`, `status` and the
-uvmcp tools work, and every swap, approval, burner and budget is refused. (You can set addresses in the
-config's `[routers]` table for testing; every page then says the router comes from your config.)
+v0.2.0 signs on Base. UvRouter 1.2.0 (`0x0Dc5Cf7AeD22AC4D0D03eC4f28227A1BCC571261`, source verified on
+Sourcify) and its two enforcers are built in with their code hashes; a router in the config's
+`[routers]` table never replaces a built-in one. UvRouter's fee is capped at 0.5% in the contract, and
+uvsign refuses any swap above that cap and shows the fee on every page.
+
+BNB Chain is not live yet: its router address is zero, so every swap, approval, burner and budget there
+is refused. (You can set an address in the config's `[routers]` table for testing; every page then says
+the router comes from your config.)
 
 The BNB Chain price feeds are not vetted yet: they are checked only by their on-chain description and
 decimals, and BNB itself has no feed.
@@ -444,7 +480,9 @@ covers the confirm page's token, session, Host and Origin checks. `tests/proxy.r
 a stub uvmcp server. `tests/audit.rs` holds one regression test per finding of the November 2026 internal review.
 `tests/chain.rs` runs on anvil: burners, the price floor and sequencer check, the
 keystore flow through the page, an unset router, and budget mode against the real Delegation Framework
-bytecode. `wallet_page_e2e` is a manual test for a real browser.
+bytecode. `tests/base.rs` covers Base: the pins, the spend cap and price floor rules, and a budget on
+anvil with the deployed UvRouter and enforcer bytecode; `UVSIGN_BASE_RPC=<url> cargo test --test base live`
+also checks the pins against a Base node. `wallet_page_e2e` is a manual test for a real browser.
 
 ## License
 

@@ -276,7 +276,7 @@ pub async fn wizard(home: &Path) -> Result<(), String> {
         &[
             ("Ask me every time", "you approve each transaction"),
             ("Burner wallet", "a small funded hot wallet the agent uses alone; most you can lose = what you fund"),
-            ("Budget", "the agent swaps from your wallet within on-chain limits; most you can lose = the budget"),
+            ("Budget", "the agent swaps from your wallet within on-chain limits; most you can lose = the budget (on Base: about cap × (tolerance + oracle gap))"),
         ],
     );
     println!();

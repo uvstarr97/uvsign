@@ -102,6 +102,57 @@ impl Rpc {
         v.as_str().and_then(|s| s.parse().ok()).ok_or(RpcError::BadAnswer)
     }
 
+    /// View calls (pool lookups) in Multicall3 batches of
+    /// `route::VIEW_CHUNK`, each eth_call limited to `route::CALL_GAS`. A
+    /// failed batch answers None for its calls.
+    pub async fn view_batch(&self, calls: &[(Address, Vec<u8>)]) -> Vec<Option<Bytes>> {
+        use crate::route;
+        let mut out = vec![];
+        for chunk in calls.chunks(route::VIEW_CHUNK) {
+            let tx = json!({"to": route::MULTICALL3, "data": Bytes::from(route::aggregate3_data(chunk)), "gas": format!("{:#x}", route::CALL_GAS)});
+            match self.raw("eth_call", json!([tx, "latest"])).await.ok().and_then(|v| v.as_str().and_then(|s| s.parse::<Bytes>().ok())) {
+                Some(ret) => out.extend(route::aggregate3_out(&ret, chunk.len())),
+                None => out.extend(vec![None; chunk.len()]),
+            }
+        }
+        out
+    }
+
+    /// Quoter calls, EACH in its own eth_call of `route::QUOTE_GAS` (so one
+    /// pool cannot use up another's gas, R1), sent as JSON-RPC batches of 20,
+    /// with an optional state override (patched quoters). None: that call failed.
+    pub async fn quote_each(&self, calls: &[(Address, Vec<u8>)], overrides: Option<&Value>) -> Vec<Option<Bytes>> {
+        let gas = format!("{:#x}", crate::route::QUOTE_GAS);
+        let mut out = vec![];
+        for chunk in calls.chunks(20) {
+            let body: Vec<Value> = chunk
+                .iter()
+                .enumerate()
+                .map(|(i, (to, d))| {
+                    let tx = json!({"to": to, "data": Bytes::copy_from_slice(d), "gas": gas});
+                    let params = match overrides {
+                        Some(o) => json!([tx, "latest", o]),
+                        None => json!([tx, "latest"]),
+                    };
+                    json!({"jsonrpc": "2.0", "id": i, "method": "eth_call", "params": params})
+                })
+                .collect();
+            let mut answers = vec![None; chunk.len()];
+            let got: Option<Vec<Value>> = match self.http.post(&self.url).json(&body).send().await {
+                Ok(r) => r.json().await.ok(),
+                Err(_) => None,
+            };
+            for a in got.unwrap_or_default() {
+                let (Some(i), Some(r)) = (a.get("id").and_then(Value::as_u64), a.get("result").and_then(Value::as_str)) else { continue };
+                if let Some(slot) = answers.get_mut(i as usize) {
+                    *slot = r.parse::<Bytes>().ok();
+                }
+            }
+            out.extend(answers);
+        }
+        out
+    }
+
     pub async fn chain_id(&self) -> Result<u64, RpcError> {
         q(&self.raw("eth_chainId", json!([])).await?)?.try_into().map_err(|_| RpcError::BadAnswer)
     }

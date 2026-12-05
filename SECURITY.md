@@ -20,6 +20,8 @@ In scope:
   user did not approve;
 - ways for an agent or a web page to approve, or to read the confirm page's tokens;
 - a burner or agent key signing outside its rules;
+- budget limits on Base signed without a valid spend cap and price floor, or with caps, feeds,
+  tolerance or recipients other than the documented rules allow;
 - leaks of key material, passwords or the confirm token (logs, tool output, files with loose permissions);
 - network connections other than the configured uvmcp URL and RPC, or Tor mode leaking outside Tor.
 

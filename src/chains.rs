@@ -24,6 +24,17 @@ pub struct Token {
     pub feed: Option<Feed>,
 }
 
+/// UvRouter's two caveat enforcers. Where a chain has them, every budget must use both.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Enforcers {
+    /// UvPriceFloorEnforcer: each swap's minimum output against Chainlink prices.
+    pub floor: Address,
+    pub floor_code: B256,
+    /// UvSpendCapEnforcer: the total sold per token over the life of a delegation.
+    pub cap: Address,
+    pub cap_code: B256,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct Chain {
     pub id: u64,
@@ -34,6 +45,10 @@ pub struct Chain {
     pub router: Address,
     /// Where `router` came from, shown on every page: built in, or the user's config.
     pub router_source: &'static str,
+    /// Code hash of the built-in router, checked on chain before anything for it is signed.
+    /// `None` for a router taken from the config.
+    pub router_code: Option<B256>,
+    pub enforcers: Option<Enforcers>,
     pub default_rpc: &'static str,
     pub native_feed: Option<Feed>,
     /// Chainlink L2 sequencer uptime feed. Prices are not used while it
@@ -111,9 +126,16 @@ pub const BASE: Chain = Chain {
     name: "Base",
     native_symbol: "ETH",
     wnative: address!("4200000000000000000000000000000000000006"),
-    // TODO(release): UvRouter on Base.
-    router: Address::ZERO,
+    // UvRouter 1.2.0, source verified on Sourcify; its fee cap (MAX_FEE_BPS) is 50.
+    router: address!("0Dc5Cf7AeD22AC4D0D03eC4f28227A1BCC571261"),
     router_source: "built in",
+    router_code: Some(b256!("d02ce5e71244e2a3d7c0f039e7293d05957241e8adcfca1e5d3274953ecc9350")),
+    enforcers: Some(Enforcers {
+        floor: address!("98ac73737236Ccf0ED7fFcc9cc351e784E5D8cE5"),
+        floor_code: b256!("2e31e1f235a23c53062d613081a05864482ec3792be625ef4cfdcc6e862a4380"),
+        cap: address!("6C805c7A51e975b7dBE5eAacEb51Bd3192334b6D"),
+        cap_code: b256!("3cf0d196578f80ad9bc55a4e1435b398f34e28fd4fea3393aeba7e94c0f04210"),
+    }),
     default_rpc: "https://mainnet.base.org",
     native_feed: feed(address!("71041dddad3595F9CEd3DcCFBe3D1F4b0a16Bb70"), "ETH / USD", 3_000),
     sequencer: Some(address!("BCF85224fc0756B9Fa45aA7892530B47e10b6433")),
@@ -137,6 +159,8 @@ pub const BSC: Chain = Chain {
     // TODO(release): UvRouter on BNB Chain.
     router: Address::ZERO,
     router_source: "built in",
+    router_code: None,
+    enforcers: None,
     default_rpc: "https://bsc-dataseed.bnbchain.org",
     native_feed: None,
     sequencer: None,
@@ -159,10 +183,18 @@ pub fn chain(id: u64) -> Option<Chain> {
 }
 
 impl Chain {
-    /// Every Delegation Framework contract budget mode relies on, with its expected code hash.
+    /// Every contract budget mode relies on, with its expected code hash: the
+    /// Delegation Framework and, where pinned, UvRouter and its two enforcers.
     pub fn df_pins(&self) -> Vec<(Address, &'static str, B256)> {
         let mut v = vec![(df::DELEGATION_MANAGER, "DelegationManager", self.df_code[0]), (df::STATELESS_DELEGATOR, "EIP7702StatelessDeleGator", self.df_code[1])];
         v.extend(df::ENFORCERS);
+        if let Some(h) = self.router_code {
+            v.push((self.router, "UvRouter", h));
+        }
+        if let Some(e) = self.enforcers {
+            v.push((e.floor, "UvPriceFloorEnforcer", e.floor_code));
+            v.push((e.cap, "UvSpendCapEnforcer", e.cap_code));
+        }
         v
     }
 

@@ -38,7 +38,8 @@ pub const BAD_SIGNATURE: Refusal = no("BAD_SIGNATURE", "the signature is not fro
 pub const UPGRADE_IN_WALLET: Refusal = no("UPGRADE_IN_WALLET", "your account is not upgraded to MetaMask's smart account (EIP7702StatelessDeleGator); upgrade it in your wallet first, or use a keystore or Ledger");
 pub const CONTRACT_WALLET: Refusal = no("CONTRACT_WALLET", "your account is a contract wallet; budget mode needs an ordinary account that upgrades with EIP-7702");
 pub const BAD_INPUT: Refusal = no("BAD_INPUT", "the arguments are not well-formed");
-pub const DF_MISMATCH: Refusal = no("CONTRACT_MISMATCH", "a Delegation Framework contract on this chain is not the verified code, so budget mode is off");
+pub const DF_MISMATCH: Refusal = no("CONTRACT_MISMATCH", "a Delegation Framework, UvRouter or enforcer contract on this chain is not the verified code, so budget mode is off");
+pub const ROUTER_MISMATCH: Refusal = no("ROUTER_MISMATCH", "the code at the pinned UvRouter address is not the verified UvRouter");
 pub const AGENT_UNPRICED: Refusal = no("UNPRICED", "no Chainlink feed is configured for both tokens, and you did not allow unpriced swaps for this budget");
 pub const ANOTHER_PENDING: Refusal = no("ANOTHER_CONFIRMATION_OPEN", "another confirmation is still open; finish or reject it first");
 pub const HOT_FEE_CAP: Refusal = no("FEE_CAP", "the most this transaction could pay in network fee is above the cap for keys that sign without you");
@@ -248,7 +249,7 @@ fn token_in_live_budget(ctx: &Ctx, chain_id: u64, owner: Address, token: Address
     delegations(ctx).iter().any(|d| d.chain_id == chain_id && d.expiry > t && d.delegator == owner && d.sell_tokens.contains(&token))
 }
 
-async fn check_rpc(rpc: &Rpc, chain: &Chain) -> Result<(), Refusal> {
+pub async fn check_rpc(rpc: &Rpc, chain: &Chain) -> Result<(), Refusal> {
     if rpc.chain_id().await? != chain.id {
         return Err(RPC_CHAIN);
     }
@@ -501,6 +502,23 @@ pub async fn check_df(rpc: &Rpc, chain: &Chain) -> Result<(), Refusal> {
     Ok(())
 }
 
+/// The built-in router's code must be the verified UvRouter (a router from the config has no pin).
+pub async fn check_router(rpc: &Rpc, chain: &Chain) -> Result<(), Refusal> {
+    match chain.router_code {
+        Some(want) if alloy_primitives::keccak256(rpc.code(chain.router).await?) != want => Err(ROUTER_MISMATCH),
+        _ => Ok(()),
+    }
+}
+
+/// How much of `token` the agent has sold under delegation `hash`, read from
+/// the pinned UvSpendCapEnforcer, keyed by the pinned DelegationManager.
+pub async fn cap_spent(rpc: &Rpc, chain: &Chain, hash: B256, token: Address) -> Result<U256, Refusal> {
+    let e = chain.enforcers.ok_or(limits::CAP)?;
+    let call = abi::uv::spentCall { delegationManager: df::DELEGATION_MANAGER, delegationHash: hash, token }.abi_encode();
+    let r = rpc.call(e.cap, &call).await?;
+    abi::uv::spentCall::abi_decode_returns(&r).map_err(|_| RpcError::BadAnswer.into())
+}
+
 const PENDING_KEEP_SECS: u64 = 3600;
 
 fn final_entry(id: &str, r: Result<Value, Refusal>) -> Value {
@@ -625,7 +643,18 @@ async fn sign_and_send_inner(ctx: &Ctx, args: &Value) -> Result<Value, Refusal> 
     }
     let rpc = ctx.rpc(&chain);
     check_rpc(&rpc, &chain).await?;
+    let to_router = match &action {
+        Action::Swap(_) => true,
+        Action::Approve { spender, amount, .. } => *spender == chain.router && !amount.is_zero(),
+        _ => false,
+    };
+    if to_router {
+        check_router(&rpc, &chain).await?;
+    }
     let mut checks: Vec<String> = verify::passed(&action, &role, req.as_ref()).into_iter().map(String::from).collect();
+    if to_router && chain.router_code.is_some() {
+        checks.push("UvRouter is the verified code".into());
+    }
     let mut warnings = vec![];
     let mut extra_rows = vec![];
     if let (Role::Main { user }, Action::Approve { token, spender, amount }) = (&role, &action) {
@@ -640,26 +669,44 @@ async fn sign_and_send_inner(ctx: &Ctx, args: &Value) -> Result<Value, Refusal> 
         }
     }
     let agent_unpriced = match &action {
-        Action::Redeem { hash, .. } => {
+        Action::Redeem { hash, delegation, swap } => {
             check_df(&rpc, &chain).await?;
             checks.push("Delegation Framework contracts are the verified code".into());
+            if chain.enforcers.is_some() {
+                // The enforcer would revert anyway; refusing here keeps the agent's gas.
+                let cap = limits::cap_of(&chain, delegation, swap.sell)?;
+                let spent = cap_spent(&rpc, &chain, *hash, swap.sell).await?;
+                let left = limits::cap_left(cap, spent, swap.amount_in)?;
+                let d = decimals_of(&rpc, &chain, &[swap.sell]).await.get(&swap.sell).copied();
+                let sym = chain.token(swap.sell).map_or_else(|| swap.sell.to_string(), |t| t.symbol.to_string());
+                extra_rows.push((
+                    "Cap left".to_string(),
+                    format!("{} of {} {sym} (after this swap: {})", verify::fmt_amount(left, d), verify::fmt_amount(cap, d), verify::fmt_amount(left - swap.amount_in, d)),
+                ));
+                checks.push("within the spend cap you signed (read on chain from UvSpendCapEnforcer)".into());
+            }
             delegation_allows_unpriced(ctx, chain.id, *hash)
         }
         _ => false,
     };
     let hot = matches!(role, Role::Burner { .. } | Role::Agent { .. });
     if let Action::Swap(s) | Action::Redeem { swap: s, .. } = &action {
-        match price::check(&rpc, &chain, s, ctx.cfg.price_tolerance_bps, t).await? {
-            price::Priced::Floor(_) => checks.push(format!("minimum output within {:.1}% of the Chainlink price", ctx.cfg.price_tolerance_bps as f64 / 100.0)),
-            price::Priced::Unavailable if hot => return Err(price::FEED_UNAVAILABLE),
-            price::Priced::Unavailable => warnings.push(
-                "Both tokens have a Chainlink feed, but it cannot be used right now (stale, the L2 sequencer is down, or the RPC failed), so uvsign could not check the price. Check the minimum output yourself.".to_string(),
-            ),
-            price::Priced::NoFeed => match (&role, &burner) {
-                (Role::Burner { .. }, Some(b)) if !b.allow_unpriced => return Err(price::UNPRICED),
-                (Role::Agent { .. }, _) if !agent_unpriced => return Err(AGENT_UNPRICED),
-                _ => warnings.push("No Chainlink feed is configured for this pair, so uvsign could not check the price. Check the minimum output yourself.".to_string()),
-            },
+        let max_usd = ctx.cfg.unpriced_max_usd;
+        let who = match (&role, &burner) {
+            (Role::Burner { .. }, Some(b)) if !b.allow_unpriced => price::Who::Hot { max_usd, unpriced: Some(price::UNPRICED) },
+            (Role::Agent { .. }, _) if !agent_unpriced => price::Who::Hot { max_usd, unpriced: Some(AGENT_UNPRICED) },
+            _ if hot => price::Who::Hot { max_usd, unpriced: None },
+            // Only your own wallet may opt in, per swap, and you see it on the page.
+            _ => price::Who::Main { max_usd, allow_unpriced: args.get("allowUnpriced").and_then(Value::as_bool).unwrap_or(false) },
+        };
+        let p = price::assess(&rpc, &chain, s, ctx.cfg.price_tolerance_bps, &who, t).await?;
+        checks.extend(p.checks);
+        warnings.extend(p.warnings);
+    }
+    // L2: an approval above what you hold is flagged on the page.
+    if let (Role::Main { user }, Action::Approve { token, amount, .. }) = (&role, &action) {
+        if !amount.is_zero() && rpc.token_balance(*token, *user).await.map_or(true, |b| *amount > b) {
+            warnings.push("This approval is for MORE than your current balance of this token (or the balance could not be read). An exact approval is never above what you sell.".to_string());
         }
     }
     let dec = decimals_of(&rpc, &chain, &tokens_in(&action)).await;
@@ -769,6 +816,7 @@ async fn sign_limits_inner(ctx: &Ctx, args: &Value) -> Result<Value, Refusal> {
     if l.sell_tokens.iter().any(|tok| !budget_txs.iter().any(|b| b.1 == *tok)) {
         return Err(BUDGET_MISSING);
     }
+    limits::check_budgets(&l, &budget_txs.iter().map(|b| (b.1, b.2)).collect::<Vec<_>>())?;
     if let Some(a) = built.get("authorization").filter(|a| !a.is_null()) {
         let addr = a.get("address").and_then(Value::as_str).and_then(|s| s.parse::<Address>().ok());
         let cid = a.get("chainId").and_then(Value::as_u64);
@@ -805,6 +853,19 @@ async fn sign_limits_inner(ctx: &Ctx, args: &Value) -> Result<Value, Refusal> {
             format!("{} {} (your UvRouter allowance, now {})", verify::fmt_amount(*amount, d), chain.label(*token), verify::fmt_amount(*cur, d)),
         ));
     }
+    for (token, cap) in &l.caps {
+        let d = dec.get(token).copied();
+        let spent = cap_spent(&rpc, &chain, l.hash, *token).await?;
+        rows.push((
+            "Spend cap".into(),
+            format!(
+                "{} {} in total; left: {} (cap − spent, read on chain from UvSpendCapEnforcer)",
+                verify::fmt_amount(*cap, d),
+                chain.label(*token),
+                verify::fmt_amount(cap.saturating_sub(spent), d)
+            ),
+        ));
+    }
     let wallet = ctx.cfg.signer == SignerKind::Browser;
     let mut fees = vec![];
     if !wallet {
@@ -822,11 +883,12 @@ async fn sign_limits_inner(ctx: &Ctx, args: &Value) -> Result<Value, Refusal> {
             warnings.push("Your account is currently EIP-7702-delegated to another contract; the upgrade replaces that.".into());
         }
     }
-    if allow_unpriced {
+    // Where the floor is enforced on chain, every token has a feed, so there are no unpriced swaps.
+    if allow_unpriced && chain.enforcers.is_none() {
         rows.push(("Unpriced swaps".into(), "allowed".into()));
         warnings.push("You allow the agent to swap pairs that have no Chainlink feed. uvsign cannot check the price of those swaps, so a bad price is more likely there.".into());
     }
-    let checks = vec![
+    let mut checks = vec![
         "only UvRouter's swapWithAllowance, no native coin".to_string(),
         "output only to your own address".into(),
         "single pool per swap, canonical calldata pinned".into(),
@@ -835,7 +897,12 @@ async fn sign_limits_inner(ctx: &Ctx, args: &Value) -> Result<Value, Refusal> {
         "Delegation Framework contracts are the verified code".into(),
         "the signed hash is computed here, not taken from the server".into(),
     ];
-    let p = Prompt { title: "Give an agent key spending limits".into(), headline: Some(limits::MAX_LOSS.into()), rows, checks, warnings, notice: None, mode: Mode::Device };
+    if chain.enforcers.is_some() {
+        checks.push("a spend cap per token, enforced on chain; each budget equals its cap".into());
+        checks.push("a Chainlink price floor on every swap, enforced on chain, with the pinned feeds".into());
+        checks.push("UvRouter and both enforcers are the verified code".into());
+    }
+    let p = Prompt { title: "Give an agent key spending limits".into(), headline: Some(limits::max_loss(&chain).into()), rows, checks, warnings, notice: None, mode: Mode::Device };
     let hash = alloy_sol_types::SolStruct::eip712_signing_hash(&limits::typed(&d), &limits::domain(chain.id));
     let mut steps: Vec<Value> = budget_txs.iter().map(|(tx, _, _)| json!({"kind": "tx", "tx": wallet_tx(tx, owner)})).collect();
     steps.push(json!({"kind": "typed", "data": limits::typed_json(chain.id, &d)}));
@@ -912,7 +979,7 @@ async fn sign_limits_inner(ctx: &Ctx, args: &Value) -> Result<Value, Refusal> {
         "delegation": dj,
         "delegationHash": l.hash,
         "transactions": tx_hashes,
-        "maxLoss": limits::MAX_LOSS,
+        "maxLoss": limits::max_loss(&chain),
         "allowUnpriced": allow_unpriced,
         "next": "Pass this delegation to uvmcp_swap_build (with the agent key as taker), then send the redeem transaction with sign_and_send.",
     }))

@@ -11,6 +11,7 @@ pub mod limits;
 pub mod mcp;
 pub mod ops;
 pub mod price;
+pub mod route;
 pub mod rpc;
 pub mod setup;
 pub mod ui;
