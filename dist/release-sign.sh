@@ -33,7 +33,7 @@ trap 'rm -rf "$work"' EXIT
 
 step "1. The tag"
 local_commit=$(git -C "$local_repo" rev-parse "$tag^{commit}") || die "no $tag in $local_repo"
-refs=$(git ls-remote "https://github.com/$repo" "refs/tags/$tag")
+refs=$(git ls-remote "https://github.com/$repo" "refs/tags/$tag" "refs/tags/$tag^{}")
 # An annotated tag also lists its commit as refs/tags/<tag>^{}; a lightweight one only itself.
 remote_commit=$(awk -v r="refs/tags/$tag^{}" '$2 == r {print $1}' <<<"$refs")
 [[ -n "$remote_commit" ]] || remote_commit=$(awk -v r="refs/tags/$tag" '$2 == r {print $1}' <<<"$refs")
