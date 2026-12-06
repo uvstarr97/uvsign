@@ -42,10 +42,10 @@ block unsigned programs outright; build from source in that case.
 ## Reproducible Linux builds
 
 ```sh
-git clone https://github.com/uvstarr97/uvsign && cd uvsign && git checkout v0.2.4
+git clone https://github.com/uvstarr97/uvsign && cd uvsign && git checkout v0.2.5
 dist/build-linux.sh x86_64 out
-sha256sum out/uvsign      # compare with uvsign-0.2.4-x86_64-unknown-linux-musl in SHA256SUMS
+sha256sum out/uvsign      # compare with uvsign-0.2.5-x86_64-unknown-linux-musl in SHA256SUMS
 ```
 
 macOS and Windows binaries carry a GitHub build attestation:
-`gh attestation verify uvsign-0.2.4-aarch64-apple-darwin --repo uvstarr97/uvsign`.
+`gh attestation verify uvsign-0.2.5-aarch64-apple-darwin --repo uvstarr97/uvsign`.

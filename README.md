@@ -29,8 +29,8 @@ manual verification, updates and reproducible builds.
 From source (Rust; the toolchain is pinned in `rust-toolchain.toml`):
 
 ```sh
-cargo install --locked --git https://github.com/uvstarr97/uvsign --tag v0.2.4                     # Ledger
-cargo install --locked --git https://github.com/uvstarr97/uvsign --tag v0.2.4 --features trezor  # Ledger and Trezor
+cargo install --locked --git https://github.com/uvstarr97/uvsign --tag v0.2.5                     # Ledger
+cargo install --locked --git https://github.com/uvstarr97/uvsign --tag v0.2.5 --features trezor  # Ledger and Trezor
 ```
 
 Linux builds with Ledger need the libudev headers; Windows builds need the Visual Studio Build Tools
