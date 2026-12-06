@@ -1,0 +1,194 @@
+# Builds the release binaries for a version tag into a DRAFT release with an
+# UNSIGNED SHA256SUMS. The release key is not available here: the maintainer
+# signs and publishes with dist/release-sign.sh.
+# Actions are pinned to commit SHAs; the Linux build image is pinned by digest.
+
+name: release
+
+on:
+  push:
+    tags: ["v[0-9]+.[0-9]+.[0-9]+"]
+
+permissions: {}
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  # Ledger (default feature) and Trezor in every release build.
+  FEATURES: trezor
+  CARGO_PROFILE_RELEASE_STRIP: symbols
+  CARGO_INCREMENTAL: "0"
+  CARGO_TERM_COLOR: never
+
+jobs:
+  linux:
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - { runner: ubuntu-24.04, arch: x86_64 }
+          - { runner: ubuntu-24.04-arm, arch: aarch64 }
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+      id-token: write      # build provenance attestation (Sigstore, GitHub's own)
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build (static musl, pinned image; reproducible with dist/build-linux.sh)
+        run: |
+          CONTAINER_ENGINE=docker dist/build-linux.sh "${{ matrix.arch }}" build-out
+      - name: Package
+        run: dist/package.sh "${{ matrix.arch }}-unknown-linux-musl" build-out/uvsign out
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: out/*
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: linux-${{ matrix.arch }}
+          path: out/*
+          if-no-files-found: error
+
+  macos:
+    strategy:
+      fail-fast: true
+      matrix:
+        target: [aarch64-apple-darwin, x86_64-apple-darwin]
+    # Apple silicon runner; the Intel build is cross-compiled with Xcode's SDK.
+    runs-on: macos-15
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build
+        run: |
+          rustup show active-toolchain
+          rustup target add "${{ matrix.target }}"
+          export RUSTFLAGS="--remap-path-prefix=$GITHUB_WORKSPACE=. --remap-path-prefix=$HOME/.cargo=cargo"
+          cargo build --release --locked --features "$FEATURES" --target "${{ matrix.target }}"
+      # Optional Apple code signature (off unless UVSIGN_MACOS_SIGN=true); unrelated to the release signature.
+      - name: Developer ID signature and notarization (disabled)
+        if: ${{ vars.UVSIGN_MACOS_SIGN == 'true' }}
+        env:
+          CERT_P12: ${{ secrets.MACOS_DEVELOPER_ID_P12 }}
+          CERT_PASSWORD: ${{ secrets.MACOS_DEVELOPER_ID_PASSWORD }}
+          IDENTITY: ${{ secrets.MACOS_DEVELOPER_ID_IDENTITY }}
+          NOTARY_KEY: ${{ secrets.MACOS_NOTARY_API_KEY_P8 }}
+          NOTARY_KEY_ID: ${{ secrets.MACOS_NOTARY_KEY_ID }}
+          NOTARY_ISSUER: ${{ secrets.MACOS_NOTARY_ISSUER }}
+        run: |
+          bin="target/${{ matrix.target }}/release/uvsign"
+          kc="$RUNNER_TEMP/sign.keychain-db"; kcpw=$(openssl rand -hex 16)
+          security create-keychain -p "$kcpw" "$kc"
+          security unlock-keychain -p "$kcpw" "$kc"
+          printf '%s' "$CERT_P12" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security import "$RUNNER_TEMP/cert.p12" -k "$kc" -P "$CERT_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: -k "$kcpw" "$kc" >/dev/null
+          codesign --force --keychain "$kc" --options runtime --timestamp --sign "$IDENTITY" "$bin"
+          printf '%s' "$NOTARY_KEY" > "$RUNNER_TEMP/notary.p8"
+          ditto -c -k "$bin" "$RUNNER_TEMP/notarize.zip"
+          xcrun notarytool submit "$RUNNER_TEMP/notarize.zip" --key "$RUNNER_TEMP/notary.p8" \
+            --key-id "$NOTARY_KEY_ID" --issuer "$NOTARY_ISSUER" --wait
+          rm -f "$RUNNER_TEMP/cert.p12" "$RUNNER_TEMP/notary.p8"
+          security delete-keychain "$kc"
+      - name: Package
+        run: dist/package.sh "${{ matrix.target }}" "target/${{ matrix.target }}/release/uvsign" out
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: out/*
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: macos-${{ matrix.target }}
+          path: out/*
+          if-no-files-found: error
+
+  windows:
+    runs-on: windows-2025
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build (MSVC, static CRT, so no VC++ redistributable is needed)
+        run: |
+          rustup show active-toolchain
+          rustup target add x86_64-pc-windows-msvc
+          export RUSTFLAGS="-C target-feature=+crt-static --remap-path-prefix=$GITHUB_WORKSPACE=. --remap-path-prefix=$USERPROFILE\\.cargo=cargo"
+          cargo build --release --locked --features "$FEATURES" --target x86_64-pc-windows-msvc
+      # Optional Authenticode signature (off unless UVSIGN_WINDOWS_SIGN=true).
+      - name: Authenticode signature (disabled)
+        if: ${{ vars.UVSIGN_WINDOWS_SIGN == 'true' }}
+        shell: pwsh
+        env:
+          CERT_PFX: ${{ secrets.WINDOWS_CODESIGN_PFX }}
+          CERT_PASSWORD: ${{ secrets.WINDOWS_CODESIGN_PASSWORD }}
+        run: |
+          $pfx = Join-Path $env:RUNNER_TEMP 'cert.pfx'
+          [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:CERT_PFX))
+          $signtool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\signtool.exe" | Sort-Object FullName | Select-Object -Last 1
+          & $signtool.FullName sign /fd SHA256 /td SHA256 /tr http://timestamp.digicert.com /f $pfx /p $env:CERT_PASSWORD target\x86_64-pc-windows-msvc\release\uvsign.exe
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          Remove-Item $pfx
+      - name: Package
+        run: dist/package.sh x86_64-pc-windows-msvc target/x86_64-pc-windows-msvc/release/uvsign.exe out
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: out/*
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows
+          path: out/*
+          if-no-files-found: error
+
+  draft:
+    needs: [linux, macos, windows]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write      # create the draft release and upload to it
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: assets
+          merge-multiple: true
+      - name: SHA256SUMS (unsigned) and draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -eu
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n1)
+          [ "$TAG" = "v$version" ] || { echo "tag $TAG does not match Cargo.toml version $version" >&2; exit 1; }
+          cp CHANGELOG.md "assets/uvsign-$version-CHANGELOG.md"
+          cd assets
+          expected="uvsign-$version-CHANGELOG.md"
+          for t in x86_64-unknown-linux-musl aarch64-unknown-linux-musl aarch64-apple-darwin x86_64-apple-darwin; do
+            expected="$expected uvsign-$version-$t uvsign-$version-$t.tar.gz"
+          done
+          expected="$expected uvsign-$version-x86_64-pc-windows-msvc.exe uvsign-$version-x86_64-pc-windows-msvc.zip"
+          export LC_ALL=C
+          # shellcheck disable=SC2086 # $expected is a list of plain file names
+          [ "$(printf '%s\n' * | tr '\n' ' ')" = "$(printf '%s\n' $expected | sort | tr '\n' ' ')" ] || { ls; echo "unexpected file set" >&2; exit 1; }
+          sha256sum -- * > ../SHA256SUMS && mv ../SHA256SUMS SHA256SUMS
+          cat SHA256SUMS
+          awk -v v="$version" '$0 ~ "^## "v"( |$)" {p=1; next} /^## / {p=0} p' ../CHANGELOG.md > ../notes.md
+          printf '\n---\nDraft: not signed yet. Installers and `uvsign update` accept it only once SHA256SUMS.sig is uploaded (dist/release-sign.sh).\n' >> ../notes.md
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --draft --verify-tag --title "uvsign $version" --notes-file ../notes.md ./*

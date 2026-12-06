@@ -1,0 +1,42 @@
+name: Improvement proposal
+description: Propose a change to uvsign.
+title: "Proposal: "
+labels: [proposal]
+body:
+  - type: input
+    id: summary
+    attributes:
+      label: Summary
+      description: One line.
+    validations:
+      required: true
+  - type: textarea
+    id: motivation
+    attributes:
+      label: Motivation
+      description: The problem this solves.
+    validations:
+      required: true
+  - type: textarea
+    id: change
+    attributes:
+      label: Proposed change
+    validations:
+      required: true
+  - type: textarea
+    id: security
+    attributes:
+      label: Security impact
+      description: What changes in what uvsign checks or signs. "None" needs a reason.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+  - type: checkboxes
+    id: implement
+    attributes:
+      label: Implementation
+      options:
+        - label: I am willing to implement this.

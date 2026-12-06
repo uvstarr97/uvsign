@@ -1,0 +1,17 @@
+{
+    "version": "0.2.4",
+    "description": "Local transaction signer and MCP proxy for AI agents (uvmcp). Checks each transaction on your machine before you sign.",
+    "homepage": "https://uvstack.xyz/mcp/",
+    "license": "MIT|Apache-2.0",
+    "notes": [
+        "Run 'uvsign' for the guided setup. Update with 'scoop update uvsign'.",
+        "Release signature: SHA256SUMS.sig on the release page (ssh-keygen -Y verify; see the README)."
+    ],
+    "architecture": {
+        "64bit": {
+            "url": "https://github.com/uvstarr97/uvsign/releases/download/v0.2.4/uvsign-0.2.4-x86_64-pc-windows-msvc.exe#/uvsign.exe",
+            "hash": "sha256:FILL_FROM_THE_VERIFIED_SHA256SUMS"
+        }
+    },
+    "bin": "uvsign.exe"
+}

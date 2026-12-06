@@ -1,0 +1,64 @@
+[package]
+name = "uvsign"
+version = "0.2.4"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/uvstarr97/uvsign"
+homepage = "https://uvstack.xyz/mcp/"
+readme = "README.md"
+description = "Local signer and MCP proxy for uvmcp. Checks each transaction on your machine before you or a limited key signs it."
+keywords = ["mcp", "ethereum", "signer", "ledger", "wallet"]
+categories = ["command-line-utilities", "cryptography::cryptocurrencies"]
+publish = false
+
+[workspace]
+
+[[bin]]
+name = "uvsign"
+path = "src/main.rs"
+
+[features]
+default = ["ledger"]
+ledger = ["dep:alloy-signer-ledger"]
+trezor = ["dep:alloy-signer-trezor"]
+
+[dependencies]
+alloy-primitives = { version = "=1.7.3", features = ["serde", "k256"] }
+alloy-sol-types = { version = "=1.7.3" }
+alloy-consensus = { version = "=2.5.0", features = ["k256"] }
+alloy-eips = { version = "=2.5.0", features = ["k256"] }
+alloy-network = { version = "=2.5.0" }
+alloy-signer = { version = "=2.5.0" }
+alloy-signer-local = { version = "=2.5.0", features = ["keystore"] }
+alloy-signer-ledger = { version = "=2.5.0", optional = true, features = ["eip712", "eip7702"] }
+alloy-signer-trezor = { version = "=2.5.0", optional = true }
+axum = { version = "=0.8.9", default-features = false, features = ["http1", "tokio", "form", "json"] }
+reqwest = { version = "=0.13.5", default-features = false, features = ["json", "rustls", "socks"] }
+rmcp = { version = "=3.12.0", default-features = false, features = ["server", "client", "transport-io", "transport-streamable-http-client-reqwest", "reqwest"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "time", "sync", "io-std", "process"] }
+toml = "0.9"
+zeroize = "1"
+rpassword = "7"
+rand = "0.8"
+hex = "0.4"
+# Release signatures (OpenSSH sshsig, Ed25519) for `uvsign update`.
+ed25519-dalek = { version = "=2.2.0", default-features = false, features = ["std", "fast"] }
+sha2 = "0.10"
+base64 = "0.23"
+
+[target.'cfg(unix)'.dependencies]
+libc = "=0.2.191"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_Console", "Win32_System_Threading", "Win32_UI_Shell"] }
+
+[dev-dependencies]
+tempfile = "3"
+rmcp = { version = "=3.12.0", default-features = false, features = ["server", "transport-streamable-http-server"] }
+axum = { version = "=0.8.9", default-features = false, features = ["http1", "tokio", "form", "json"] }
+
+[profile.release]
+codegen-units = 1
+lto = true
