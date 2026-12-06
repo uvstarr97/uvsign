@@ -26,7 +26,7 @@ confirmation is open at a time.
 | Value | the native coin sent does not match exactly |
 | Approvals | the spender is not the pinned UvRouter; more than you sell; the token is in a live agent budget |
 | Revokes | a zero approval on a contract without a nonzero ERC-20 `allowance()` for that spender |
-| Limits | fee above 0.3%, a hop token other than WETH/USDC/cbBTC (Base), an approval of 2^128 or more, a deadline in the past or more than 10 minutes out, gas above 3M |
+| Limits | fee above 0.3%, a hop token other than WETH/USDC/cbBTC (Base), an approval of 2^128 or more, a deadline more than 60 seconds in the past (clock tolerance) or more than 10 minutes ahead, gas above 3M |
 | Network fee | base fee above the chain's cap; the priority fee is cut to the cap; an agent key or burner over its per-transaction cap |
 
 Refusals are fixed sentences; text from the server, the chain or a revert is never passed on.
@@ -79,6 +79,11 @@ uvsign writes there are owned by your user, with a protected access list for you
 only; files are written to a new temp file and renamed into place, junctions on the way must belong to
 you or the system, and uvsign refuses to write when the protection does not hold (for example on FAT32
 or exFAT). Hot keys (agent key, burners) are only as safe as your user account.
+
+An AI agent that can run shell commands as your user (Claude Code, Codex, Gemini CLI, OpenCode, ...)
+counts as local software. It can read burner and agent key files and edit uvsign's config. With such
+agents use "ask every time" with a hardware wallet, or budget mode, whose limits are enforced on chain
+even if the agent key leaks. Keep burner balances small.
 
 ## Tor
 

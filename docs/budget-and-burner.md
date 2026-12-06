@@ -14,7 +14,7 @@ delegation (MetaMask Delegation Framework v1.3.0) and accepts one shape only: Uv
 `swapWithAllowance`, no native value, a single hop, output to you, an expiry within 90 days, a limited
 number of swaps. The Delegation Framework contracts are checked against pinned code hashes. You sign
 with your main wallet, which must be (or be upgraded with EIP-7702 to) MetaMask's
-EIP7702StatelessDeleGator.
+EIP7702StatelessDeleGator. The upgrade is a lasting change to your main account.
 
 On Base every budget must carry exactly one of each UvRouter enforcer:
 

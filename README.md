@@ -70,7 +70,8 @@ Hermes Agent.
 - **Own wallet.** Every transaction opens a confirm page on 127.0.0.1 showing uvsign's own decoded
   summary. Nothing is signed until you approve.
 - **Budget** (`uvsign agent-key new`). The agent gets its own key and a delegation you sign with your
-  main wallet (MetaMask Delegation Framework, EIP-7702). On Base an on-chain spend cap and Chainlink
+  main wallet (MetaMask Delegation Framework, EIP-7702). Budget mode upgrades your main account with
+  EIP-7702 to MetaMask's delegator code: a lasting change to the account. On Base an on-chain spend cap and Chainlink
   price floor limit it; most you can lose is about cap × (tolerance + oracle gap).
 - **Burner** (`uvsign burner new --fund 50 USDC --expires 24h`). A fresh hot key funded from your
   wallet that may only swap to itself through the pinned router and send back to you. Most you can lose
@@ -89,7 +90,15 @@ cannot perform.
 
 It cannot protect you from a compromised machine: malware running as your user or as administrator
 can read hot keys (agent key, burners) and watch what you approve. Keep your main key in a hardware
-wallet or an encrypted keystore, and do not give the agent your password. Pairs without Chainlink
+wallet or an encrypted keystore, and do not give the agent your password.
+
+An AI agent that can run shell commands as your user (Claude Code, Codex, Gemini CLI, OpenCode, ...)
+counts as local software. It can read burner and agent key files and edit uvsign's config. With such
+agents use "ask every time" with a hardware wallet, or budget mode, whose limits are enforced on chain
+even if the agent key leaks. Keep burner balances small.
+
+The deadline check accepts a deadline up to 60 seconds in the past (clock tolerance) and at most
+10 minutes ahead. Pairs without Chainlink
 feeds are signed only up to `unpriced_max_usd` ($25).
 
 uvsign has had internal security reviews only, no external audit. See [SECURITY.md](SECURITY.md).
@@ -100,7 +109,7 @@ uvsign has had internal security reviews only, no external audit. See [SECURITY.
 
 | Wallet | Swaps | Fund a burner | Budget mode |
 |---|---|---|---|
-| Keystore | ✓ on anvil | ✓ on anvil | ✓ on anvil with the real Delegation Framework bytecode |
+| Keystore | ✓ on anvil | ✓ on anvil | ✓ on a local test chain (anvil) with the real Delegation Framework bytecode |
 | Ledger | ✓ real device, Linux and Windows | ○ | ? the Ethereum app signs EIP-7702 authorizations only for contracts Ledger allows |
 | Trezor | ○ | ○ | ✗ cannot sign typed data or EIP-7702 authorizations |
 | MetaMask | ✓ page flow with a stand-in EIP-6963 wallet; ○ real extension | ○ | ○ if the account is already a MetaMask smart account |
@@ -108,6 +117,10 @@ uvsign has had internal security reviews only, no external audit. See [SECURITY.
 | Ambire | ○ | ○ | ✗ its EIP-7702 upgrade points to its own contract |
 | Coinbase Wallet | ○ | ○ | ✗ contract wallet |
 | Mobile wallets | ✗ the page only talks to extensions in the same browser | ✗ | ✗ |
+
+Burner wallets are also tested on a real network (Windows). Budget mode is tested with a keystore on a
+local test chain; with other wallets it is untested, as above. Budget mode upgrades your main account
+with EIP-7702 to MetaMask's delegator code, which is a lasting change to the account.
 
 ## Development
 
