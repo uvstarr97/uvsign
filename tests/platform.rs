@@ -25,8 +25,11 @@ fn win_sddl(p: &Path) -> String {
     let out = std::process::Command::new("powershell")
         .args(["-NoProfile", "-NonInteractive", "-Command", "(Get-Acl -LiteralPath $env:UVSIGN_ACL_PATH).Sddl"])
         .env("UVSIGN_ACL_PATH", p)
+        // PowerShell 7's module path breaks Get-Acl in Windows PowerShell 5.1.
+        .env_remove("PSModulePath")
         .output()
         .unwrap();
+    assert!(out.status.success(), "Get-Acl failed: {}", String::from_utf8_lossy(&out.stderr));
     String::from_utf8_lossy(&out.stdout).trim().to_string()
 }
 
