@@ -12,7 +12,7 @@ use windows_sys::Win32::{
     Security::{
         Authorization::{
             ConvertSecurityDescriptorToStringSecurityDescriptorW, ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
-            GetSecurityInfo, SetSecurityInfo, SDDL_REVISION_1, SE_FILE_OBJECT,
+            ConvertStringSidToSidW, GetSecurityInfo, SetSecurityInfo, SDDL_REVISION_1, SE_FILE_OBJECT,
         },
         GetSecurityDescriptorDacl, GetSecurityDescriptorOwner, GetTokenInformation, TokenUser, ACL, DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION,
         PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER,
@@ -163,10 +163,40 @@ impl Drop for Sd {
     }
 }
 
+/// A SID as SDDL writes it, `S-1-…` or an alias (`LA`, `BA`, `SY`, …), in its
+/// full `S-1-…` form. SDDL output uses the alias whenever one exists (the
+/// built-in Administrator, RID 500, is `LA`), so SIDs are compared this way,
+/// never as the text SDDL happened to print.
+pub fn canonical_sid(s: &str) -> Option<String> {
+    if s.is_empty() {
+        return None;
+    }
+    unsafe {
+        let mut psid: PSID = std::ptr::null_mut();
+        if ConvertStringSidToSidW(wide(s.as_ref()).as_ptr(), &mut psid) == 0 {
+            return None;
+        }
+        let mut out: *mut u16 = std::ptr::null_mut();
+        let ok = ConvertSidToStringSidW(psid, &mut out);
+        LocalFree(psid);
+        if ok == 0 {
+            return None;
+        }
+        let r = from_wide(out).into_string().ok();
+        LocalFree(out.cast());
+        r
+    }
+}
+
+/// Same SID, whichever way each is written. An unparsable one matches nothing.
+pub fn same_sid(a: &str, b: &str) -> bool {
+    matches!((canonical_sid(a), canonical_sid(b)), (Some(x), Some(y)) if x == y)
+}
+
 pub fn sddl_matches(sddl: &str, sid: &str, dir: bool) -> bool {
     let Some(rest) = sddl.strip_prefix("O:") else { return false };
     let Some(d) = rest.find("D:") else { return false };
-    if &rest[..d] != sid {
+    if !same_sid(&rest[..d], sid) {
         return false;
     }
     let dacl = &rest[d + 2..];
@@ -174,13 +204,23 @@ pub fn sddl_matches(sddl: &str, sid: &str, dir: bool) -> bool {
     if !dacl[..open].contains('P') || !dacl.ends_with(')') {
         return false;
     }
-    let mut aces: Vec<&str> = dacl[open + 1..dacl.len() - 1].split(")(").collect();
     let f = if dir { "OICI" } else { "" };
-    let (a, b) = (format!("A;{f};FA;;;{sid}"), format!("A;{f};FA;;;SY"));
-    let mut want = vec![a.as_str(), b.as_str()];
-    aces.sort_unstable();
+    let mut got = vec![];
+    for ace in dacl[open + 1..dacl.len() - 1].split(")(") {
+        let a: Vec<&str> = ace.split(';').collect();
+        if a.len() != 6 || a[0] != "A" || a[1] != f || a[2] != "FA" || !a[3].is_empty() || !a[4].is_empty() {
+            return false;
+        }
+        match canonical_sid(a[5]) {
+            Some(t) => got.push(t),
+            None => return false,
+        }
+    }
+    let (Some(me), Some(system)) = (canonical_sid(sid), canonical_sid("SY")) else { return false };
+    let mut want = vec![me, system];
+    got.sort_unstable();
     want.sort_unstable();
-    aces == want
+    got == want
 }
 
 struct Handle(HANDLE);
@@ -193,7 +233,7 @@ impl Drop for Handle {
 
 /// The user, Administrators (elevated runs), SYSTEM, TrustedInstaller (`C:\`).
 fn trusted_owner(owner: &str, sid: &str) -> bool {
-    owner == sid || owner == "BA" || owner == "SY" || owner == "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464"
+    ["BA", "SY", "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464", sid].iter().any(|t| same_sid(owner, t))
 }
 
 fn check_owner(h: HANDLE, sid: &str, path: &Path) -> io::Result<()> {
@@ -254,7 +294,7 @@ pub fn secure_existing(path: &Path, dir: bool) -> io::Result<()> {
     let h = open(path, READ_CONTROL | WRITE_DAC, FILE_FLAG_BACKUP_SEMANTICS).map_err(not_ours)?;
     check_owner(h.0, &want.sid, path)?;
     let mut what = DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION;
-    let h = if owner_of(h.0)? == want.sid {
+    let h = if same_sid(&owner_of(h.0)?, &want.sid) {
         h
     } else {
         what |= OWNER_SECURITY_INFORMATION;
@@ -416,5 +456,36 @@ pub fn enable_vt(stderr: bool) -> bool {
             return false;
         }
         mode & ENABLE_VIRTUAL_TERMINAL_PROCESSING != 0 || SetConsoleMode(h, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING) != 0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{canonical_sid, same_sid, sddl_matches};
+
+    #[test]
+    fn sddl_aliases_compare_as_sids() {
+        let la = canonical_sid("LA").unwrap();
+        assert!(la.starts_with("S-1-5-21-") && la.ends_with("-500"), "{la}");
+        assert!(same_sid("SY", "S-1-5-18") && same_sid("BA", "S-1-5-32-544") && same_sid(&la, "LA"));
+        assert!(!same_sid("LA", "BA") && !same_sid("", "") && !same_sid("XX", "XX"));
+
+        // What GetSecurityInfo gives back when uvsign runs as the built-in Administrator.
+        assert!(sddl_matches("O:LAD:PAI(A;OICI;FA;;;LA)(A;OICI;FA;;;SY)", &la, true));
+        assert!(sddl_matches(&format!("O:{la}D:P(A;;FA;;;LA)(A;;FA;;;S-1-5-18)"), "LA", false));
+
+        // Still strict: another owner, another trustee, an extra or missing entry,
+        // inheritance not cut, wrong rights or flags, an unknown alias.
+        let other = "S-1-5-21-1-2-3-1001";
+        assert!(!sddl_matches("O:LAD:PAI(A;OICI;FA;;;LA)(A;OICI;FA;;;SY)", other, true));
+        assert!(!sddl_matches("O:BAD:PAI(A;OICI;FA;;;LA)(A;OICI;FA;;;SY)", &la, true));
+        assert!(!sddl_matches("O:LAD:PAI(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)", &la, true));
+        assert!(!sddl_matches("O:LAD:PAI(A;OICI;FA;;;LA)(A;OICI;FA;;;SY)(A;OICI;FR;;;WD)", &la, true));
+        assert!(!sddl_matches("O:LAD:PAI(A;OICI;FA;;;LA)", &la, true));
+        assert!(!sddl_matches("O:LAD:AI(A;OICI;FA;;;LA)(A;OICI;FA;;;SY)", &la, true));
+        assert!(!sddl_matches("O:LAD:PAI(A;OICI;FR;;;LA)(A;OICI;FA;;;SY)", &la, true));
+        assert!(!sddl_matches("O:LAD:PAI(A;;FA;;;LA)(A;;FA;;;SY)", &la, true));
+        assert!(!sddl_matches("O:LAD:PAI(A;OICI;FA;;;XX)(A;OICI;FA;;;SY)", &la, true));
+        assert!(!sddl_matches("O:LAD:PAI(D;OICI;FA;;;WD)(A;OICI;FA;;;LA)(A;OICI;FA;;;SY)", &la, true));
     }
 }
