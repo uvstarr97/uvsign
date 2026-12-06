@@ -15,6 +15,13 @@ pub const FEED_UNAVAILABLE: Refusal = Refusal {
     reason: "both tokens have a Chainlink feed but it cannot be used right now (stale, sequencer down, or the RPC failed); a key without a person watching never swaps without the floor",
 };
 
+pub const SOURCES_DISAGREE: Refusal = Refusal {
+    code: "PRICE_SOURCES_DISAGREE",
+    reason: "your configured RPC and uvsign's built-in RPC report different Chainlink prices; one of them is wrong, so nothing was signed. Check the rpc entries in config.toml",
+};
+/// How far two RPCs' reads of the same feed may differ (a round can change between the reads).
+pub const CROSS_CHECK_BPS: u64 = 50;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Priced {
     Floor(U256),
@@ -59,6 +66,22 @@ pub async fn read(rpc: &Rpc, f: &Feed, now: u64) -> Option<Price> {
     Some(Price { answer: r.answer.into_raw(), decimals })
 }
 
+pub fn agree(a: Price, b: Price) -> bool {
+    let (hi, lo) = if a.answer > b.answer { (a.answer, b.answer) } else { (b.answer, a.answer) };
+    a.decimals == b.decimals && (hi - lo).saturating_mul(U256::from(10_000u64)) <= lo.saturating_mul(U256::from(CROSS_CHECK_BPS))
+}
+
+/// Reads `f` from the user's RPC and, if given, the built-in one; `high` keeps the larger answer.
+pub async fn read_checked(rpc: &Rpc, reference: Option<&Rpc>, f: &Feed, now: u64, high: bool) -> Result<Option<Price>, Refusal> {
+    let Some(a) = read(rpc, f, now).await else { return Ok(None) };
+    let Some(r) = reference else { return Ok(Some(a)) };
+    let Some(b) = read(r, f, now).await else { return Ok(None) };
+    if !agree(a, b) {
+        return Err(SOURCES_DISAGREE);
+    }
+    Ok(Some(if (a.answer >= b.answer) == high { a } else { b }))
+}
+
 /// Sequencer uptime feed: answer 0 means up; `startedAt` is when that status began.
 async fn sequencer_up(rpc: &Rpc, feed: Address, now: u64) -> bool {
     let Ok(r) = rpc.call(feed, &abi::latestRoundDataCall {}.abi_encode()).await else { return false };
@@ -67,17 +90,27 @@ async fn sequencer_up(rpc: &Rpc, feed: Address, now: u64) -> bool {
     r.answer.is_zero() && since != 0 && since.saturating_add(crate::chains::SEQUENCER_GRACE_SECS) < now
 }
 
-pub async fn check(rpc: &Rpc, chain: &Chain, s: &Swap, tolerance_bps: u64, now: u64) -> Result<Priced, Refusal> {
+/// With a `reference` RPC both must agree, and the floor uses the higher of the two.
+pub async fn check(rpc: &Rpc, reference: Option<&Rpc>, chain: &Chain, s: &Swap, tolerance_bps: u64, now: u64) -> Result<Priced, Refusal> {
     let buy: Address = s.buy();
     let (Some(fi), Some(fo), Some(di), Some(do_)) = (chain.feed_of(s.sell), chain.feed_of(buy), chain.decimals(s.sell), chain.decimals(buy)) else {
         return Ok(Priced::NoFeed);
     };
-    if let Some(seq) = chain.sequencer {
-        if !sequencer_up(rpc, seq, now).await {
+    if let Some(r) = reference {
+        if r.chain_id().await.ok() != Some(chain.id) {
             return Ok(Priced::Unavailable);
         }
     }
-    let (Some(pi), Some(po)) = (read(rpc, &fi, now).await, read(rpc, &fo, now).await) else { return Ok(Priced::Unavailable) };
+    if let Some(seq) = chain.sequencer {
+        for x in std::iter::once(rpc).chain(reference) {
+            if !sequencer_up(x, seq, now).await {
+                return Ok(Priced::Unavailable);
+            }
+        }
+    }
+    let pi = read_checked(rpc, reference, &fi, now, true).await?;
+    let po = read_checked(rpc, reference, &fo, now, false).await?;
+    let (Some(pi), Some(po)) = (pi, po) else { return Ok(Priced::Unavailable) };
     match floor(s.amount_in, di, pi, do_, po, tolerance_bps) {
         Some(f) if s.min_out >= f => Ok(Priced::Floor(f)),
         Some(_) => Err(BELOW_FLOOR),
@@ -112,11 +145,11 @@ pub async fn own_quote(rpc: &Rpc, chain: &Chain, s: &Swap) -> Option<U256> {
     f.out.checked_mul(U256::from(10_000u64.saturating_sub(s.fee_bps))).map(|x| x / U256::from(10_000u64))
 }
 
-pub async fn usd_value(rpc: &Rpc, chain: &Chain, token: Address, amount: U256, now: u64) -> Option<f64> {
-    let (f, d) = (chain.feed_of(token)?, chain.decimals(token)?);
-    let p = read(rpc, &f, now).await?;
+pub async fn usd_value(rpc: &Rpc, reference: Option<&Rpc>, chain: &Chain, token: Address, amount: U256, now: u64) -> Result<Option<f64>, Refusal> {
+    let (Some(f), Some(d)) = (chain.feed_of(token), chain.decimals(token)) else { return Ok(None) };
+    let Some(p) = read_checked(rpc, reference, &f, now, true).await? else { return Ok(None) };
     let x = |v: U256, dec: u8| v.to_string().parse::<f64>().ok().map(|n| n / 10f64.powi(dec as i32));
-    Some(x(amount, d)? * x(p.answer, p.decimals)?)
+    Ok(x(amount, d).zip(x(p.answer, p.decimals)).map(|(a, b)| a * b))
 }
 
 pub enum Who {
@@ -131,15 +164,18 @@ pub struct Assessed {
 }
 
 /// Only Chainlink authorizes; the own on-chain quote can refuse, never authorize.
-pub async fn assess(rpc: &Rpc, chain: &Chain, s: &Swap, tolerance_bps: u64, who: &Who, now: u64) -> Result<Assessed, Refusal> {
+pub async fn assess(rpc: &Rpc, reference: Option<&Rpc>, chain: &Chain, s: &Swap, tolerance_bps: u64, who: &Who, now: u64) -> Result<Assessed, Refusal> {
     let tol = tolerance_bps.min(MAX_TOLERANCE_BPS);
     let pct = tol as f64 / 100.0;
     let mut a = Assessed::default();
-    let cl = check(rpc, chain, s, tol, now).await?;
+    let cl = check(rpc, reference, chain, s, tol, now).await?;
     if let (Priced::NoFeed, Who::Hot { unpriced: Some(r), .. }) = (cl, who) {
         return Err(*r);
     }
     match cl {
+        Priced::Floor(_) if reference.is_some() => {
+            a.checks.push(format!("minimum output within {pct:.1}% of the Chainlink price, read from your RPC and uvsign's built-in one"))
+        }
         Priced::Floor(_) => a.checks.push(format!("minimum output within {pct:.1}% of the Chainlink price")),
         Priced::Unavailable if matches!(who, Who::Hot { .. }) => return Err(FEED_UNAVAILABLE),
         Priced::NoFeed | Priced::Unavailable => {
@@ -147,7 +183,7 @@ pub async fn assess(rpc: &Rpc, chain: &Chain, s: &Swap, tolerance_bps: u64, who:
                 Who::Main { max_usd, allow_unpriced } => (*max_usd, *allow_unpriced),
                 Who::Hot { max_usd, .. } => (*max_usd, false),
             };
-            match usd_value(rpc, chain, s.sell, s.amount_in, now).await {
+            match usd_value(rpc, reference, chain, s.sell, s.amount_in, now).await? {
                 Some(v) if v <= max_usd => a.warnings.push(format!(
                     "No Chainlink price for this pair. It is small (about ${v:.2}, your limit is ${max_usd:.0}), so it may be signed: check the minimum output yourself."
                 )),
@@ -184,5 +220,15 @@ mod tests {
         let f = floor(U256::from(3_000_000_000u64), 6, usdc, 18, eth, 100).unwrap();
         assert_eq!(f, U256::from(990_000_000_000_000_000u64));
         assert!(floor(U256::from(1), 18, Price { answer: U256::ZERO, decimals: 8 }, 6, usdc, 300).is_none());
+    }
+
+    #[test]
+    fn cross_check_tolerance() {
+        let p = |a: u64, d: u8| Price { answer: U256::from(a), decimals: d };
+        assert!(agree(p(300_000_000_000, 8), p(300_000_000_000, 8)));
+        assert!(agree(p(300_000_000_000, 8), p(301_500_000_000, 8)));
+        assert!(!agree(p(300_000_000_000, 8), p(301_500_000_001, 8)));
+        assert!(!agree(p(301_500_000_001, 8), p(300_000_000_000, 8)));
+        assert!(!agree(p(300_000_000_000, 8), p(300_000_000_000, 18)));
     }
 }

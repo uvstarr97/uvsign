@@ -4531,8 +4531,9 @@ dependencies = [
 
 [[package]]
 name = "uvsign"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
+ "aes",
  "alloy-consensus",
  "alloy-eips",
  "alloy-network",
@@ -4544,13 +4545,16 @@ dependencies = [
  "alloy-sol-types",
  "axum",
  "base64",
+ "ctr",
  "ed25519-dalek",
  "hex",
+ "hmac",
  "libc",
  "rand 0.8.8",
  "reqwest",
  "rmcp",
  "rpassword",
+ "scrypt",
  "serde",
  "serde_json",
  "sha2 0.10.9",

@@ -446,6 +446,156 @@ fn ask_password(confirm: bool) -> Zeroizing<String> {
     }
 }
 
+/// `None` when there is no terminal to ask on.
+pub fn ask_secret(label: &str, new: bool) -> Option<Zeroizing<String>> {
+    loop {
+        let p = Zeroizing::new(rpassword::prompt_password(format!("{} {} ", ui::accent("?"), ui::bold(label))).ok()?);
+        if !new {
+            return Some(p);
+        }
+        if p.len() < 12 {
+            println!("  {}", ui::red("Use at least 12 characters, e.g. four random words."));
+            continue;
+        }
+        let q = Zeroizing::new(rpassword::prompt_password(format!("{} {} ", ui::accent("?"), ui::bold("Again"))).ok()?);
+        if *q != *p {
+            println!("  {}", ui::red("They do not match."));
+            continue;
+        }
+        return Some(p);
+    }
+}
+
+const NO_TERMINAL: &str = "no terminal to ask for the hot-key password on";
+
+/// Unlocks the hot keys in the terminal before a new one is made; they must already be bound to
+/// the configured main address. Sets up the hot-key password if there is none yet.
+pub async fn hot_password_for_new(ctx: &Ctx) -> Result<(), String> {
+    if ctx.hot.lock().unwrap().is_some() {
+        return Ok(());
+    }
+    if !crate::seal::exists(&ctx.home) {
+        if !ops::first_migration(ctx) {
+            return Err("the hot-key binding file is missing while hot keys or sealed burners exist; run uvsign hot-keys lock".into());
+        }
+        return hot_bind(ctx).await;
+    }
+    let main = ctx.user().ok_or("set your main address first: run uvsign")?;
+    for _ in 0..3 {
+        let pw = ask_secret("Hot-key password", false).ok_or(NO_TERMINAL)?;
+        match ops::hot_unlock(ctx, &pw) {
+            Ok(u) if u.anchor == main => return Ok(()),
+            Ok(u) => {
+                *ctx.hot.lock().unwrap() = None;
+                return Err(format!(
+                    "your hot keys are bound to {}, but config.toml names {main}; if you changed it yourself, run uvsign hot-keys lock",
+                    u.anchor
+                ));
+            }
+            Err(keys::KeyError::WrongPassword) => println!("  {}", ui::red("That is not the hot-key password.")),
+            Err(e) => return Err(e.reason().into()),
+        }
+    }
+    Err("the hot-key password was wrong three times".into())
+}
+
+/// Asks for the hot-key password (a new one if there is none) and binds the hot keys to the
+/// configured main address: the person confirms any change by typing, and the main wallet signs.
+pub async fn hot_bind(ctx: &Ctx) -> Result<(), String> {
+    let main = ctx.user().ok_or("set your main address first: run uvsign")?;
+    let exists = crate::seal::exists(&ctx.home);
+    let locked: Vec<_> = ops::hot_keys(ctx).into_iter().filter(|k| !k.has_pass_file()).collect();
+    if !exists {
+        println!(
+            "  {}",
+            ui::dim("Hot keys (agent key, burners) are encrypted with a hot-key password. uvsign keeps it in memory only and asks for it once per run.")
+        );
+        println!("  {}", ui::dim("Use a password of its own: not your keystore's, and not one you use elsewhere."));
+    }
+    let mut tries = 0;
+    let (pw, bound) = loop {
+        tries += 1;
+        if tries > 3 {
+            return Err("the hot-key password was wrong three times".into());
+        }
+        let fresh = !exists && locked.is_empty();
+        let pw = ask_secret(if fresh { "New hot-key password" } else { "Hot-key password" }, fresh).ok_or(NO_TERMINAL)?;
+        if fresh {
+            let main_ks = ctx.cfg.keystore.as_ref().filter(|_| ctx.cfg.signer == SignerKind::Keystore);
+            if main_ks.is_some_and(|ks| keys::open_keystore(ks, &pw).is_ok()) {
+                println!("  {}", ui::red("That is your main keystore's password. Choose another one."));
+                tries -= 1;
+                continue;
+            }
+            break (pw, None);
+        }
+        let ok = if exists {
+            match crate::seal::open_key(&ctx.home, &pw) {
+                Ok((_, bound)) => Some(bound),
+                Err(keys::KeyError::WrongPassword) => None,
+                Err(e) => return Err(e.reason().into()),
+            }
+        } else {
+            locked[0].open(Some(&pw)).is_ok().then_some(None)
+        };
+        if let Some(bound) = ok {
+            break (pw, bound);
+        }
+        println!("  {}", ui::red("That is not the hot-key password."));
+    };
+    let salt = crate::seal::salt(&ctx.home);
+    match (exists, bound) {
+        (true, None) => Err(format!(
+            "the hot-key binding file in {} was modified by another program, so uvsign cannot tell which address your hot keys belong to. Start with new hot keys (see SECURITY.md, \"An agent with a shell\")",
+            ctx.home.display()
+        )),
+        (true, Some(old)) if old == main => {
+            ops::hot_setup(ctx, &pw, main, keys::HOT_LOG_N, salt, &[], &[]).map_err(|e| e.reason().to_string())
+        }
+        (true, Some(old)) => {
+            println!();
+            println!("  {}", ui::red(&format!("CHANGE where hot-key funds go: {old} → {main}")));
+            println!("  {}", ui::dim("Only continue if you changed your main address yourself. Another program can edit config.toml."));
+            println!("  {}", ui::dim(&format!("Both wallets sign: first {old}, the one the hot keys belong to now, then {main}.")));
+            let tail = format!("{main:x}");
+            let tail = &tail[tail.len() - 6..];
+            let typed = ui::input(&format!("Type the last 6 characters of {main} to confirm, or press Enter to cancel"), "");
+            if !typed.trim().eq_ignore_ascii_case(tail) {
+                return Err("the hot keys were not rebound".into());
+            }
+            let mut old_ctx = ctx.clone();
+            old_ctx.cfg.address = Some(old);
+            match ctx.cfg.signer {
+                SignerKind::Keystore => {
+                    let p = ui::input(&format!("Keystore file of {old}"), "Enter for the configured one");
+                    if !p.trim().is_empty() {
+                        old_ctx.cfg.keystore = Some(PathBuf::from(p.trim()));
+                    }
+                }
+                SignerKind::Ledger | SignerKind::Trezor => {
+                    let i = ui::input(&format!("Account index of {old}"), "Enter for the configured one");
+                    if let Ok(i) = i.trim().parse() {
+                        old_ctx.cfg.hd_index = i;
+                    }
+                }
+                SignerKind::Browser => println!("  {}", ui::dim(&format!("Switch your wallet to {old} for the first page."))),
+            }
+            let from_old =
+                ops::sign_rebind(&old_ctx, salt, main).await.map_err(|r| format!("the wallet the hot keys belong to did not sign the move: {}", r.reason))?;
+            let sig = ops::sign_binding(ctx, salt, Some(old)).await.map_err(|r| format!("your main wallet did not sign the binding: {}", r.reason))?;
+            ops::hot_setup(ctx, &pw, main, keys::HOT_LOG_N, salt, &sig, &from_old).map_err(|e| e.reason().to_string())
+        }
+        (false, _) => {
+            println!("  {}", ui::dim(&format!("Burner funds will only ever be returned to your main address {main}.")));
+            if !ui::yes(&format!("Bind your hot keys to {main}? Your main wallet signs this on the confirm page."), false) {
+                return Err("the hot keys were not bound".into());
+            }
+            let sig = ops::sign_binding(ctx, salt, None).await.map_err(|r| format!("your main wallet did not sign the binding: {}", r.reason))?;
+            ops::hot_setup(ctx, &pw, main, keys::HOT_LOG_N, salt, &sig, &[]).map_err(|e| e.reason().to_string())
+        }
+    }
+}
+
 pub fn keystore_flow(cfg: &mut Config, home: &Path, import: Option<bool>) -> Result<Address, String> {
     let choice = match import {
         Some(false) => 0,
@@ -463,12 +613,13 @@ pub fn keystore_flow(cfg: &mut Config, home: &Path, import: Option<bool>) -> Res
     let addr = match choice {
         0 => {
             let pw = ask_password(true);
-            keys::new_keystore(&path, &pw).map_err(|e| e.reason().to_string())?
+            keys::store_keystore(&path, &keys::random_key(), &pw, keys::STRONG_LOG_N).map_err(|e| e.reason().to_string())?
         }
         1 => {
             let key = Zeroizing::new(rpassword::prompt_password(format!("{} {} ", ui::accent("?"), ui::bold("Private key (hidden)"))).unwrap_or_default());
+            let key = keys::parse_private_key(&key).map_err(|e| e.reason().to_string())?;
             let pw = ask_password(true);
-            keys::import_keystore(&path, &key, &pw).map_err(|e| e.reason().to_string())?
+            keys::store_keystore(&path, &key, &pw, keys::STRONG_LOG_N).map_err(|e| e.reason().to_string())?
         }
         _ => {
             let p = PathBuf::from(ui::input("Keystore file", "path"));
@@ -563,7 +714,10 @@ pub async fn wizard(home: &Path) -> Result<(), String> {
     match mode {
         1 => extra.push(format!("Create a burner when you need one: {}", ui::accent("uvsign burner new --fund 50 USDC --expires 24h"))),
         2 => {
-            let a = ops::agent_key_new(&ctx).map_err(|r| r.reason.to_string())?;
+            if !ops::agent_key(&ctx).exists() {
+                hot_password_for_new(&ctx).await?;
+            }
+            let a = ops::agent_key_new(&ctx, false).map_err(|r| r.reason.to_string())?;
             println!("{}", ui::ok_line(&format!("Agent key {a}")));
             extra.push("Ask your agent to set up a budget (limits_build, then sign_limits).".into());
         }

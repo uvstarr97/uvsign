@@ -159,7 +159,12 @@ fn uint(n: u64) -> Vec<u8> {
 }
 
 fn unpinned_chains() -> Vec<chains::Chain> {
+    unpinned_chains_at(chains::BASE.default_rpc)
+}
+
+fn unpinned_chains_at(rpc: &str) -> Vec<chains::Chain> {
     let mut b = chains::BASE;
+    b.default_rpc = Box::leak(rpc.to_string().into_boxed_str());
     b.router = Address::ZERO;
     b.router_code = None;
     b.enforcers = None;
@@ -172,7 +177,8 @@ fn ctx_for(rpc_url: &str) -> Ctx {
     cfg.rpc.insert("8453".into(), rpc_url.to_string());
     cfg.routers.insert("8453".into(), ROUTER);
     let mut ctx = Ctx::new(cfg, home, false);
-    ctx.chain_table = Some(unpinned_chains());
+    ctx.chain_table = Some(unpinned_chains_at(rpc_url));
+    approve_settings(&ctx);
     ctx
 }
 
@@ -182,13 +188,34 @@ fn with_keystore(ctx: &mut Ctx) -> Address {
     ctx.cfg.keystore = Some(ks);
     ctx.cfg.address = Some(user);
     ctx.cfg.signer = SignerKind::Keystore;
+    approve_settings(ctx);
     user
+}
+fn approve_settings(ctx: &Ctx) {
+    use alloy_signer::SignerSync;
+    let key: alloy_signer_local::PrivateKeySigner = match &ctx.cfg.keystore {
+        Some(ks) if ctx.cfg.address != Some(FUNDER) => uvsign::keys::open_keystore(ks, "correct-horse").unwrap(),
+        _ => "ac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80".parse().unwrap(),
+    };
+    let s = ops::current_settings(ctx);
+    let sig = key.sign_message_sync(s.message().as_bytes()).unwrap();
+    uvsign::settings::record(&ctx.home, &s, &sig.as_bytes()).unwrap();
+    let salt = uvsign::seal::salt(&ctx.home);
+    let bound = key.sign_message_sync(uvsign::seal::binding_message(&salt, key.address()).as_bytes()).unwrap();
+    let mut keys = vec!["ac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80".parse::<alloy_signer_local::PrivateKeySigner>().unwrap()];
+    keys.extend(ctx.cfg.keystore.as_ref().and_then(|ks| uvsign::keys::open_keystore(ks, "correct-horse").ok()));
+    let was = uvsign::seal::open_key(&ctx.home, "hot-horse-battery").ok().and_then(|(_, a)| a);
+    let from_old = match keys.iter().find(|k| Some(k.address()) == was) {
+        Some(k) => k.sign_message_sync(uvsign::seal::rebind_message(&salt, k.address(), key.address()).as_bytes()).unwrap().as_bytes().to_vec(),
+        None => vec![],
+    };
+    ops::hot_setup(ctx, "hot-horse-battery", key.address(), 18, salt, &bound.as_bytes(), &from_old).unwrap();
 }
 
 fn make_burner(ctx: &Ctx, allow_unpriced: bool) -> Address {
     let dir = ctx.burners_dir();
     let tmp = HotKey::at(&dir, "tmp");
-    let a = tmp.create().unwrap();
+    let a = tmp.create(None).unwrap();
     let fin = HotKey::at(&dir, &format!("{a:#x}"));
     std::fs::rename(&tmp.key, &fin.key).unwrap();
     std::fs::rename(&tmp.pass, &fin.pass).unwrap();
@@ -315,7 +342,7 @@ fn prompt(mode: Mode) -> Prompt {
 async fn start_page(mode: Mode) -> (String, tokio::task::JoinHandle<Outcome>) {
     let (tx, rx) = tokio::sync::oneshot::channel();
     let h = tokio::spawn(async move {
-        confirm(prompt(mode), Duration::from_secs(20), move |u| {
+        confirm(prompt(mode), Duration::from_secs(20), None, move |u| {
             let _ = tx.send(u);
         })
         .await
@@ -362,6 +389,7 @@ async fn fabricated_wallet_result_is_refused() {
     let anvil = anvil_or_skip!();
     let mut ctx = ctx_for(&anvil.url);
     ctx.cfg.signer = SignerKind::Browser;
+    approve_settings(&ctx);
     ctx.cfg.tx_seen_timeout_secs = 2;
     ctx.confirm_url_sink = Some(Arc::new(|url: String| {
         tokio::spawn(async move {
@@ -483,7 +511,7 @@ async fn allowance_is_read_set_and_guarded() {
     let user = with_keystore(&mut ctx);
     let pages = Arc::new(Mutex::new(vec![]));
     ctx.confirm_url_sink = Some(person(vec![Some("correct-horse")], pages.clone()));
-    let agent = ops::agent_key_new(&ctx).unwrap();
+    let agent = ops::agent_key_new(&ctx, false).unwrap();
     for a in [user, agent] {
         anvil.send(json!({"from": FUNDER, "to": a, "value": format!("{:#x}", U256::from(10u64).pow(U256::from(18)))})).await;
     }
@@ -492,6 +520,7 @@ async fn allowance_is_read_set_and_guarded() {
     anvil.install_df().await;
     anvil.as_user(user, json!({"from": user, "to": token, "data": Bytes::from(abi::approveCall { spender: ROUTER, amount: U256::MAX }.abi_encode())})).await;
     ops::set_agent_unpriced(&ctx, true).unwrap();
+    approve_settings(&ctx);
     let d = delegation(user, agent, token, weth, 77);
     let dj = uvsign::limits::delegation_json(&d);
 
@@ -680,8 +709,15 @@ async fn burner_key_survives_an_unseen_funding() {
     ctx.confirm_url_sink = Some(person(vec![Some("correct-horse")], pages.clone()));
     anvil.send(json!({"from": FUNDER, "to": user, "value": format!("{:#x}", U256::from(10u64).pow(U256::from(18)))})).await;
     let amount = U256::from(10u64).pow(U256::from(17));
-    let plan =
-        ops::BurnerPlan { chain: ctx.chain(8453).unwrap(), token: chains::NATIVE, amount, gas: U256::ZERO, expires: ops::now() + 3600, allow_unpriced: false };
+    let plan = ops::BurnerPlan {
+        chain: ctx.chain(8453).unwrap(),
+        token: chains::NATIVE,
+        amount,
+        gas: U256::ZERO,
+        expires: ops::now() + 3600,
+        allow_unpriced: false,
+        password_file: false,
+    };
     let r = ops::burner_new(&ctx, plan).await.expect("no error: the key must not be thrown away");
     assert!(r["status"] == "funds_seen" || r["status"] == "funding_unconfirmed", "{r}");
     let burner: Address = r["burner"].as_str().unwrap().parse().unwrap();
@@ -691,6 +727,7 @@ async fn burner_key_survives_an_unseen_funding() {
     assert!(HotKey::at(&ctx.burners_dir(), &format!("{burner:#x}")).exists(), "the key is kept");
     let mut honest = ctx.clone();
     honest.cfg.rpc.insert("8453".into(), anvil.url.clone());
+    approve_settings(&honest);
     ops::reconcile_burners(&honest).await;
     assert!(!ops::burners(&honest)[0].pending_funding);
     let before = anvil.balance(user).await;

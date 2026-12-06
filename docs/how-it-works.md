@@ -44,8 +44,11 @@ minimum output below it, never approve one.
 The page runs on 127.0.0.1 at a random port and one-time path, shows only uvsign's decoded summary,
 and loads nothing from the network (`default-src 'none'`). Only the first visit gets a session; every
 action needs the session cookie and form token. An unanswered page expires after five minutes and
-nothing is approved by default. The browser is opened through a user-only launcher file, so the URL
-never appears on a command line.
+nothing is approved by default. The browser is opened through a user-only launcher file, deleted once
+the page loads, so the URL never appears on a command line. Other programs running as you can still
+read that file, open the page first or show a fake one. The page and the agent's answer carry the same
+request id, which helps against other programs but not against the agent that asked: it can read the
+launcher and relay the id.
 
 Approving needs your browser wallet's popup (the connected account must be your address; uvsign then
 looks the transaction up on chain), a button on your Ledger or Trezor, or your keystore password.

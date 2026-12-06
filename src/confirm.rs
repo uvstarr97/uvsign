@@ -20,8 +20,14 @@ use zeroize::Zeroizing;
 #[derive(Debug, Clone)]
 pub enum Mode {
     Password,
+    /// The hot-key password, for the agent key and burners.
+    Unlock,
     Device,
-    Wallet { from: Address, chain_id: u64, steps: Vec<Value> },
+    Wallet {
+        from: Address,
+        chain_id: u64,
+        steps: Vec<Value>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -52,6 +58,7 @@ struct St {
     nonce: String,
     host: String,
     done: Option<oneshot::Sender<Outcome>>,
+    launcher: Option<std::path::PathBuf>,
 }
 
 type Shared = Arc<Mutex<St>>;
@@ -172,6 +179,7 @@ document.getElementById('a').addEventListener('click',async ev=>{
   if(c!==D.chain){say('Refused: the wallet is not on the right chain.');ev.target.disabled=false;return}
   for(let i=0;i<D.steps.length;i++){const s=D.steps[i];say('Step '+(i+1)+' of '+D.steps.length+': confirm in your wallet.');
    if(s.kind==='tx'){out.push(String(await p.request({method:'eth_sendTransaction',params:[s.tx]})))}
+   else if(s.kind==='msg'){out.push(String(await p.request({method:'personal_sign',params:[s.data,D.from]})))}
    else{out.push(String(await p.request({method:'eth_signTypedData_v4',params:[D.from,JSON.stringify(s.data)]})))}}
   await post(out);say('Done. uvsign is checking the result; you can close this page.');
  }catch(e){if(out.length){await post(out)}say('Stopped: the wallet did not complete the request.'+(out.length?' Steps already done were reported to uvsign.':''));}
@@ -186,6 +194,9 @@ fn approve_html(st: &St) -> (String, Option<String>) {
     match &p.mode {
         Mode::Password => s.push_str(&format!(
             "<form method=post action=/approve><input type=hidden name=csrf value=\"{csrf}\"><p><label>Keystore password<br><input type=password name=password autocomplete=off required autofocus></label></p><button class=ok type=submit>Approve and sign</button></form><form method=post action=/reject><input type=hidden name=csrf value=\"{csrf}\"><button class=no type=submit>Reject</button></form>"
+        )),
+        Mode::Unlock => s.push_str(&format!(
+            "<form method=post action=/approve><input type=hidden name=csrf value=\"{csrf}\"><p><label>Hot-key password<br><input type=password name=password autocomplete=off required autofocus></label></p><button class=ok type=submit>Unlock and sign</button></form><form method=post action=/reject><input type=hidden name=csrf value=\"{csrf}\"><button class=no type=submit>Reject</button></form>"
         )),
         Mode::Device => s.push_str(&format!(
             "<p>After Approve, check and confirm the same transaction on your hardware wallet's screen.</p><form method=post action=/approve><input type=hidden name=csrf value=\"{csrf}\"><button class=ok type=submit>Approve, then confirm on the device</button></form><form method=post action=/reject><input type=hidden name=csrf value=\"{csrf}\"><button class=no type=submit>Reject</button></form>"
@@ -222,6 +233,9 @@ async fn launch(State(s): State<Shared>, Path(token): Path<String>, h: HeaderMap
         return page(&st, "<h1>This request is over.</h1>".into(), None);
     }
     st.launched = true;
+    if let Some(f) = st.launcher.take() {
+        let _ = std::fs::remove_file(f);
+    }
     let (body, script) = approve_html(&st);
     let mut r = page(&st, body, script);
     let cookie = format!("{}={}; HttpOnly; SameSite=Strict; Path=/", cookie_name(&st), *st.session);
@@ -242,7 +256,7 @@ async fn approve(State(s): State<Shared>, h: HeaderMap, Form(f): Form<ApproveFor
         return StatusCode::FORBIDDEN.into_response();
     }
     let outcome = match (&st.prompt.mode, password) {
-        (Mode::Password, Some(p)) if !p.is_empty() => Outcome::Approved { password: Some(p) },
+        (Mode::Password | Mode::Unlock, Some(p)) if !p.is_empty() => Outcome::Approved { password: Some(p) },
         (Mode::Device, _) => Outcome::Approved { password: None },
         _ => return StatusCode::BAD_REQUEST.into_response(),
     };
@@ -284,7 +298,8 @@ async fn result(State(s): State<Shared>, h: HeaderMap, Json(r): Json<WalletResul
     StatusCode::NO_CONTENT.into_response()
 }
 
-pub async fn confirm(prompt: Prompt, timeout: Duration, show: impl FnOnce(String)) -> Outcome {
+/// `home`: where `open_in_browser` puts the launcher file, deleted once the page is loaded.
+pub async fn confirm(prompt: Prompt, timeout: Duration, home: Option<std::path::PathBuf>, show: impl FnOnce(String)) -> Outcome {
     let listener = match tokio::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).await {
         Ok(l) => l,
         Err(_) => return Outcome::Rejected,
@@ -300,8 +315,11 @@ pub async fn confirm(prompt: Prompt, timeout: Duration, show: impl FnOnce(String
         nonce: random_hex(16).to_string(),
         host: format!("127.0.0.1:{port}"),
         done: Some(tx),
+        launcher: None,
     };
     let url = format!("http://{}/c/{}", st.host, *st.launch);
+    let mut st = st;
+    st.launcher = home.map(|h| launcher_path(&h, &url));
     let shared: Shared = Arc::new(Mutex::new(st));
     let app = Router::new()
         .route("/c/{token}", get(launch))
@@ -331,9 +349,15 @@ pub async fn confirm(prompt: Prompt, timeout: Duration, show: impl FnOnce(String
     out
 }
 
-/// Command lines are readable by other users: the browser gets a user-only redirect file, never the URL.
+pub fn launcher_path(home: &std::path::Path, url: &str) -> std::path::PathBuf {
+    use sha2::Digest;
+    home.join("launch").join(format!("{}.html", &hex::encode(sha2::Sha256::digest(url.as_bytes()))[..32]))
+}
+
+/// Command lines are readable by other users: the browser gets a user-only redirect file, never
+/// the URL. Programs running as the same user can still read it; it is deleted once loaded.
 pub fn open_in_browser(url: &str, home: &std::path::Path, enabled: bool) {
-    let path = home.join("launch").join(format!("{}.html", *random_hex(16)));
+    let path = launcher_path(home, url);
     let html = format!("<!doctype html><meta charset=utf-8><meta http-equiv=refresh content=\"0;url={url}\"><title>uvsign</title><a href=\"{url}\">Open the uvsign confirm page</a>");
     if crate::keys::write_private(&path, html.as_bytes()).is_err() {
         eprintln!("uvsign: could not write the confirm page launcher in {}", home.display());
@@ -359,7 +383,7 @@ pub fn open_in_browser(url: &str, home: &std::path::Path, enabled: bool) {
     if !ok {
         eprintln!("uvsign: open this file in your browser to confirm: {}", path.display());
     }
-    let keep = if ok { 60 } else { 3600 };
+    let keep = if ok { 20 } else { 3600 };
     std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_secs(keep));
         let _ = std::fs::remove_file(&path);

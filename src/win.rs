@@ -401,6 +401,18 @@ pub fn write_private(path: &Path, data: &[u8]) -> io::Result<()> {
     moved
 }
 
+/// Like `write_private`, but leaves the folder's own access list alone.
+pub fn write_private_file(path: &Path, data: &[u8]) -> io::Result<()> {
+    let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let name = path.file_name().ok_or_else(|| io::Error::other("no file name"))?;
+    let tmp = private_temp(dir, name, data)?;
+    let moved = std::fs::rename(&tmp, path);
+    if moved.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    moved
+}
+
 /// alloy writes with plain std::fs and would inherit the folder's ACL, so it writes into a private staging folder.
 pub fn new_keystore_via_staging<T>(path: &Path, make: impl FnOnce(&Path, &str) -> Result<T, crate::keys::KeyError>) -> Result<T, crate::keys::KeyError> {
     use crate::keys::KeyError;

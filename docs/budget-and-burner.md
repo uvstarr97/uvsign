@@ -43,6 +43,25 @@ through the pinned UvRouter to itself, approve UvRouter, and send funds back to 
 <token>` returns any other token. Expired burners are closed the next time uvsign runs, and every
 minute while serving.
 
+## Hot-key password
+
+Agent and burner keys are encrypted with one hot-key password, set when the first one is created; use
+one of its own, not your keystore's. Setting it binds the hot keys to your main address, which your
+main wallet signs on the confirm page: burner funds only ever go back there, and the burner records
+are sealed with the password, so another program cannot redirect them. A burner whose record was
+changed no longer swaps; `uvsign burner close` still returns its funds to your main address. uvsign keeps the password in memory only and asks for it the first time a run
+needs a hot key: on the confirm page while serving, in the terminal otherwise. Expired burners are
+closed in the background only while it is unlocked.
+
+`--password-file` on `agent-key new` or `burner new` writes the password next to the key instead, for
+unattended use; any program running as you can then use that key. Keys from 0.2.4 and older have such
+files: `uvsign hot-keys lock` re-encrypts them and deletes the files (`uvsign status` offers to run it
+when used in a terminal). Treat those keys as exposed: close the old burners, and take the new agent
+key the command offers, then sign new limits and revoke the old ones. If you change your main address,
+run `uvsign hot-keys lock` again: it shows the change, asks you to type the end of the new address,
+and both the old and the new wallet sign it; burners then pay back to the new one. Without the old
+wallet, start with new hot keys (see SECURITY.md).
+
 ## Comparison
 
 | | Budget | Burner |

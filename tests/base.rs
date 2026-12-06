@@ -408,6 +408,27 @@ impl Anvil {
     }
 }
 
+fn approve_settings(ctx: &Ctx) {
+    use alloy_signer::SignerSync;
+    let key: alloy_signer_local::PrivateKeySigner = match &ctx.cfg.keystore {
+        Some(ks) if true => uvsign::keys::open_keystore(ks, "correct-horse").unwrap(),
+        _ => "ac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80".parse().unwrap(),
+    };
+    let s = ops::current_settings(ctx);
+    let sig = key.sign_message_sync(s.message().as_bytes()).unwrap();
+    uvsign::settings::record(&ctx.home, &s, &sig.as_bytes()).unwrap();
+    let salt = uvsign::seal::salt(&ctx.home);
+    let bound = key.sign_message_sync(uvsign::seal::binding_message(&salt, key.address()).as_bytes()).unwrap();
+    let mut keys = vec!["ac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80".parse::<alloy_signer_local::PrivateKeySigner>().unwrap()];
+    keys.extend(ctx.cfg.keystore.as_ref().and_then(|ks| uvsign::keys::open_keystore(ks, "correct-horse").ok()));
+    let was = uvsign::seal::open_key(&ctx.home, "hot-horse-battery").ok().and_then(|(_, a)| a);
+    let from_old = match keys.iter().find(|k| Some(k.address()) == was) {
+        Some(k) => k.sign_message_sync(uvsign::seal::rebind_message(&salt, k.address(), key.address()).as_bytes()).unwrap().as_bytes().to_vec(),
+        None => vec![],
+    };
+    ops::hot_setup(ctx, "hot-horse-battery", key.address(), 18, salt, &bound.as_bytes(), &from_old).unwrap();
+}
+
 fn person(pw: &'static str, seen: Arc<Mutex<Vec<String>>>) -> Arc<dyn Fn(String) + Send + Sync> {
     Arc::new(move |url: String| {
         let seen = seen.clone();
@@ -460,14 +481,18 @@ async fn base_budget_on_anvil_with_deployed_code() {
     let mut cfg = Config { open_browser: false, ..Config::default() };
     cfg.rpc.insert("8453".into(), anvil.url.clone());
     let mut ctx = Ctx::new(cfg, home, false);
+    let mut base = chains::BASE;
+    base.default_rpc = Box::leak(anvil.url.clone().into_boxed_str());
+    ctx.chain_table = Some(vec![base, chains::BSC]);
     let ks = ctx.home.join("keystore.json");
     let user = uvsign::keys::new_keystore(&ks, "correct-horse").unwrap();
     ctx.cfg.keystore = Some(ks);
     ctx.cfg.address = Some(user);
     ctx.cfg.signer = SignerKind::Keystore;
+    approve_settings(&ctx);
     let seen = Arc::new(Mutex::new(vec![]));
     ctx.confirm_url_sink = Some(person("correct-horse", seen.clone()));
-    let agent = ops::agent_key_new(&ctx).unwrap();
+    let agent = ops::agent_key_new(&ctx, false).unwrap();
     for a in [user, agent] {
         anvil.send(json!({"from": FUNDER, "to": a, "value": format!("{:#x}", U256::from(10u64).pow(U256::from(18)))})).await;
     }

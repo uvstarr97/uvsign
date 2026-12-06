@@ -92,14 +92,24 @@ It cannot protect you from a compromised machine: malware running as your user o
 can read hot keys (agent key, burners) and watch what you approve. Keep your main key in a hardware
 wallet or an encrypted keystore, and do not give the agent your password.
 
-An AI agent that can run shell commands as your user (Claude Code, Codex, Gemini CLI, OpenCode, ...)
-counts as local software. It can read burner and agent key files and edit uvsign's config. With such
-agents use "ask every time" with a hardware wallet, or budget mode, whose limits are enforced on chain
-even if the agent key leaks. Keep burner balances small.
+An agent that can run shell commands (Claude Code, Codex, Gemini CLI, OpenCode, …) is local software
+running as you, and nothing running as you can be fully protected from it: it can replace the uvsign
+binary, rewrite its files and fake its pages. uvsign removes the easy paths. Hot keys (agent key,
+burners) are encrypted with a hot-key password that uvsign keeps in memory only and asks for once per
+run; their records and the main address they pay back to are sealed with it, so they cannot be
+rewritten without it. `--password-file` keeps the password on disk for unattended use, and `uvsign
+hot-keys lock` moves keys from older versions off their password files (treat those keys as exposed).
+The security-relevant settings (RPCs, server, routers, address, signer, keystore path, price limits)
+must match an approval signed by your main wallet; hot keys additionally require that wallet to be the
+one they are bound to. When you configure your own RPC, Chainlink prices are also read from uvsign's
+built-in RPC and the two must agree within 0.5%, and a node more than two minutes behind is refused.
+See [SECURITY.md](SECURITY.md#an-agent-with-a-shell) for what this does not cover. The safe setups
+are ask-every-time with a hardware wallet, or budget mode, whose on-chain limits hold even if the agent
+key leaks. Use burners only with amounts you can lose. Pairs without Chainlink feeds are signed only
+up to `unpriced_max_usd` ($25).
 
 The deadline check accepts a deadline up to 60 seconds in the past (clock tolerance) and at most
-10 minutes ahead. Pairs without Chainlink
-feeds are signed only up to `unpriced_max_usd` ($25).
+10 minutes ahead.
 
 uvsign has had internal security reviews only, no external audit. See [SECURITY.md](SECURITY.md).
 

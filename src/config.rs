@@ -136,7 +136,13 @@ impl Config {
         check_home(home)?;
         let p = home.join("config.toml");
         match std::fs::read_to_string(&p) {
-            Ok(s) => toml::from_str(&s).map_err(|e| format!("{}: {e}", p.display())),
+            Ok(s) => {
+                let c: Config = toml::from_str(&s).map_err(|e| format!("{}: {e}", p.display()))?;
+                if !c.unpriced_max_usd.is_finite() || c.unpriced_max_usd < 0.0 {
+                    return Err(format!("{}: unpriced_max_usd must be a number of dollars", p.display()));
+                }
+                Ok(c)
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Config::default()),
             Err(e) => Err(format!("{}: {e}", p.display())),
         }
@@ -160,6 +166,10 @@ pub struct Ctx {
     pub send_lock: std::sync::Arc<tokio::sync::Mutex<()>>,
     pub page_slot: std::sync::Arc<tokio::sync::Mutex<()>>,
     pub chain_table: Option<Vec<Chain>>,
+    /// Set once the user typed the hot-key password; never written anywhere.
+    pub hot: std::sync::Arc<std::sync::Mutex<Option<crate::seal::Unlocked>>>,
+    /// Shown on the confirm page and returned to the MCP client, so the two can be compared.
+    pub request_id: Option<String>,
 }
 
 impl Ctx {
@@ -176,6 +186,8 @@ impl Ctx {
             send_lock: Default::default(),
             page_slot: Default::default(),
             chain_table: None,
+            hot: Default::default(),
+            request_id: None,
         }
     }
 
@@ -212,6 +224,12 @@ impl Ctx {
     pub fn rpc(&self, chain: &Chain) -> Rpc {
         let url = self.cfg.rpc.get(&chain.id.to_string()).cloned().unwrap_or_else(|| chain.default_rpc.to_string());
         Rpc::new(self.http.clone(), url)
+    }
+
+    /// The built-in RPC, when the config names another one: prices are read from both.
+    pub fn reference_rpc(&self, chain: &Chain) -> Option<Rpc> {
+        let url = self.cfg.rpc.get(&chain.id.to_string())?;
+        (url.trim_end_matches('/') != chain.default_rpc.trim_end_matches('/')).then(|| Rpc::new(self.http.clone(), chain.default_rpc.to_string()))
     }
 
     pub fn server_url(&self) -> Result<String, String> {

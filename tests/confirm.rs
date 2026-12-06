@@ -35,7 +35,7 @@ fn client() -> reqwest::Client {
 async fn start(mode: Mode, timeout: Duration) -> (String, tokio::task::JoinHandle<Outcome>) {
     let (tx, rx) = oneshot::channel();
     let h = tokio::spawn(async move {
-        confirm(prompt(mode), timeout, move |u| {
+        confirm(prompt(mode), timeout, None, move |u| {
             let _ = tx.send(u);
         })
         .await

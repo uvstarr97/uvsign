@@ -54,8 +54,8 @@ async fn unpriced_swap_with_min_out_one_is_refused() {
     assert_eq!(verify::check(&chains::BASE, &tx, Role::Main { user: USER }, Some(&req), t).unwrap_err(), verify::HOP_TOKEN);
     let s = swap_of(&evil_swap(NOFEED, U256::from(1), vec![hop(0, 0, 0, NOFEED)], t), NOFEED, t);
     let rpc = uvsign::rpc::Rpc::new(reqwest::Client::new(), "http://127.0.0.1:9".into());
-    assert_eq!(price::check(&rpc, &chains::BASE, &s, 100, t).await.unwrap(), Priced::NoFeed);
-    let e = price::assess(&rpc, &chains::BASE, &s, 100, &Who::Main { max_usd: 25.0, allow_unpriced: false }, t).await.unwrap_err();
+    assert_eq!(price::check(&rpc, None, &chains::BASE, &s, 100, t).await.unwrap(), Priced::NoFeed);
+    let e = price::assess(&rpc, None, &chains::BASE, &s, 100, &Who::Main { max_usd: 25.0, allow_unpriced: false }, t).await.unwrap_err();
     assert_eq!(e, price::NO_REFERENCE);
 }
 
@@ -66,8 +66,11 @@ async fn live_unpriced_swap_above_cap_is_refused() {
     let rpc = uvsign::rpc::Rpc::new(reqwest::Client::builder().no_proxy().build().unwrap(), url);
     let s = swap_of(&evil_swap(NOFEED, U256::from(1), vec![hop(2, 0, 0, NOFEED)], t), NOFEED, t);
     assert_eq!(price::own_quote(&rpc, &chains::BASE, &s).await, None, "V4 holds AERO: no reference");
-    assert_eq!(price::assess(&rpc, &chains::BASE, &s, 100, &Who::Main { max_usd: 25.0, allow_unpriced: false }, t).await.unwrap_err(), price::NO_REFERENCE);
-    let a = price::assess(&rpc, &chains::BASE, &s, 100, &Who::Main { max_usd: 25.0, allow_unpriced: true }, t).await.unwrap();
+    assert_eq!(
+        price::assess(&rpc, None, &chains::BASE, &s, 100, &Who::Main { max_usd: 25.0, allow_unpriced: false }, t).await.unwrap_err(),
+        price::NO_REFERENCE
+    );
+    let a = price::assess(&rpc, None, &chains::BASE, &s, 100, &Who::Main { max_usd: 25.0, allow_unpriced: true }, t).await.unwrap();
     assert!(a.warnings.iter().any(|w| w.starts_with("UNPRICED SWAP")), "{a:?}");
 }
 
@@ -93,8 +96,8 @@ async fn live_minout_three_percent_below_chainlink_is_refused() {
     let s = swap_of(&evil_swap(weth(), least, vec![hop(1, 1, 500, weth())], t), weth(), t);
     let tol = uvsign::config::Config::default().price_tolerance_bps;
     assert_eq!(tol, 100);
-    assert_eq!(price::check(&rpc, &b, &s, tol, t).await.unwrap_err(), price::BELOW_FLOOR);
-    assert!(price::assess(&rpc, &b, &s, tol, &Who::Main { max_usd: 25.0, allow_unpriced: false }, t).await.is_err());
+    assert_eq!(price::check(&rpc, None, &b, &s, tol, t).await.unwrap_err(), price::BELOW_FLOOR);
+    assert!(price::assess(&rpc, None, &b, &s, tol, &Who::Main { max_usd: 25.0, allow_unpriced: false }, t).await.is_err());
 }
 
 #[test]

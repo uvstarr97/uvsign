@@ -25,15 +25,21 @@ Commands
   setup [--json]       print the config block for Claude Desktop, Claude Code, Cursor
   status [--json]      check uvmcp, the RPCs and your wallets
   verify <file|->      independent decode; --from, --sell --amount --buy [--min-out]
-  keystore new|import  create or import an encrypted keystore
+  keystore new|import|strengthen
+                       create or import an encrypted keystore; strengthen re-encrypts an
+                       older one with a slower KDF (same password)
   agent-key new|show   the agent key for budget mode (--allow-unpriced to opt in)
   burner new|list|sweep|close
+  hot-keys lock        bind hot keys to your main address; move older keys off their .pass
+                       files (and offer a new agent key: those keys count as exposed)
   update [--check|--yes|--rollback]
                        install the latest signed release (checks SHA-256 and the release signature)
 
 Flags
   --tor    everything through Tor (socks5h://127.0.0.1:9050)
   --ref=CODE  with no command: save a referral code (sent to uvmcp as ?ref=CODE)
+  --password-file  with agent-key new / burner new: keep the key's password in a file
+           next to it, for unattended use (any program running as you can then use the key)
   --json   machine-readable output
   --debug  show internal errors
 ";
@@ -94,6 +100,7 @@ fn fail(what: impl Into<String>, todo: impl Into<String>) -> Fail {
 }
 
 pub fn main() -> i32 {
+    crate::keys::harden_process();
     let mut a = Args::parse();
     if !a.debug {
         std::panic::set_hook(Box::new(|_| ui::error("uvsign hit an internal error.", "Run again with --debug and report what it prints.")));
@@ -163,6 +170,17 @@ async fn run(a: &mut Args) -> Result<i32, Fail> {
             if ctx.tor {
                 tor_check(&ctx).await?;
             }
+            if ctx.user().is_some() && !ops::settings_approved(&ctx) {
+                eprintln!(
+                    "uvsign: the settings are not approved by your wallet (or changed since); the next signature asks you to approve them on the confirm page."
+                );
+            }
+            let n = ops::pass_files(&ctx);
+            if n > 0 {
+                eprintln!(
+                    "uvsign: {n} hot key(s) have a password file on disk that any program running as you can read; run `uvsign hot-keys lock` in a terminal."
+                );
+            }
             mcp::serve(Arc::new(ctx)).await.map_err(|e| fail(e, ""))?;
             Ok(0)
         }
@@ -183,7 +201,20 @@ async fn run(a: &mut Args) -> Result<i32, Fail> {
             let import = match a.rest.first().map(String::as_str) {
                 Some("new") => false,
                 Some("import") => true,
-                _ => return Err(fail("Say which: uvsign keystore new, or uvsign keystore import.", "")),
+                Some("strengthen") => {
+                    let path = ctx.cfg.keystore.clone().ok_or_else(|| fail("No keystore is configured.", ""))?;
+                    if crate::keys::keystore_log_n(&path).is_some_and(|n| n >= crate::keys::STRONG_LOG_N) {
+                        println!("{}", ui::ok_line("The keystore already uses the stronger encryption."));
+                        return Ok(0);
+                    }
+                    let pw = zeroize::Zeroizing::new(
+                        rpassword::prompt_password(format!("{} {} ", ui::accent("?"), ui::bold("Keystore password"))).unwrap_or_default(),
+                    );
+                    let addr = crate::keys::strengthen_keystore(&path, &pw).map_err(|e| fail(format!("Not changed: {}.", e.reason()), ""))?;
+                    println!("{}", ui::ok_line(&format!("Keystore {addr} re-encrypted with scrypt n = 2^{}; same password.", crate::keys::STRONG_LOG_N)));
+                    return Ok(0);
+                }
+                _ => return Err(fail("Say which: uvsign keystore new, import or strengthen.", "")),
             };
             if ctx.home.join("keystore.json").exists() {
                 return Err(fail(format!("{} already exists.", ctx.home.join("keystore.json").display()), "Move it away first if you want a new one."));
@@ -196,9 +227,16 @@ async fn run(a: &mut Args) -> Result<i32, Fail> {
         "agent-key" => {
             let ctx = load(a)?;
             let unpriced = a.flag("--allow-unpriced");
+            let password_file = a.flag("--password-file");
             match a.rest.first().map(String::as_str) {
                 Some("new") => {
-                    let addr = ops::agent_key_new(&ctx).map_err(|r| fail(r.reason, ""))?;
+                    if !password_file && !ops::agent_key(&ctx).exists() {
+                        setup::hot_password_for_new(&ctx).await.map_err(|e| fail(format!("No agent key: {e}."), "Run it again in a terminal."))?;
+                    }
+                    let addr = ops::agent_key_new(&ctx, password_file).map_err(|r| fail(r.reason, ""))?;
+                    if password_file && !a.json {
+                        println!("{}", ui::warn_line(ops::PASS_FILE_WARNING));
+                    }
                     ops::set_agent_unpriced(&ctx, unpriced).map_err(|r| fail(r.reason, ""))?;
                     if unpriced && !a.json {
                         println!(
@@ -242,6 +280,14 @@ async fn run(a: &mut Args) -> Result<i32, Fail> {
             Ok(0)
         }
         "burner" => burner(a).await,
+        "hot-keys" => {
+            let ctx = load(a)?;
+            if a.rest.first().map(String::as_str) != Some("lock") {
+                return Err(fail("Unknown hot-keys command.", "Use: uvsign hot-keys lock"));
+            }
+            lock_hot_keys(&ctx).await?;
+            Ok(0)
+        }
         "update" => update_cmd(a).await,
         other => Err(fail(format!("Unknown command: {other}"), "See uvsign --help.")),
     }
@@ -320,6 +366,24 @@ async fn status(ctx: &Ctx, as_json: bool) -> Result<i32, Fail> {
         None => say(ui::fail_line(&format!("Signer     {signer} {}", ui::dim("· no address set; run uvsign")))),
     }
     out["signer"] = json!({"kind": ctx.cfg.signer, "address": ctx.user()});
+    if let Some(ks) = ctx.cfg.keystore.as_ref().filter(|_| ctx.cfg.signer == crate::config::SignerKind::Keystore) {
+        if crate::keys::keystore_log_n(ks).is_some_and(|n| n < crate::keys::STRONG_LOG_N) {
+            say(ui::warn_line("Keystore   uses light encryption; uvsign keystore strengthen re-encrypts it (optional, same password)"));
+        }
+    }
+    let cur = ops::current_settings(ctx);
+    let settings = crate::settings::status(&ctx.home, &cur);
+    match &settings {
+        crate::settings::Status::Approved => say(ui::ok_line(&format!("Settings   {}", ui::dim("· approved by your wallet")))),
+        crate::settings::Status::Changed(old) => {
+            say(ui::fail_line("Settings   changed since your wallet approved them; the next signature asks you to approve:"));
+            for (k, v) in crate::settings::Settings::diff(old, &cur) {
+                say(format!("           {}", ui::dim(&format!("{k}: {v}"))));
+            }
+        }
+        crate::settings::Status::Unapproved => say(ui::warn_line("Settings   not approved by your wallet yet; the next signature asks you to approve them")),
+    }
+    out["settings"] = json!({"approved": matches!(settings, crate::settings::Status::Approved), "fingerprint": cur.fingerprint()});
     let t = ops::now();
     let agent = ops::agent_address(ctx);
     let dels: Vec<_> = ops::delegations(ctx).into_iter().filter(|d| d.expiry > t).collect();
@@ -358,6 +422,18 @@ async fn status(ctx: &Ctx, as_json: bool) -> Result<i32, Fail> {
         say(ui::dim("  No open burners."));
     }
     out["burners"] = json!(bs);
+    let files = ops::pass_files(ctx);
+    out["hotKeyPasswordFiles"] = json!(files);
+    if files > 0 && !quiet {
+        say(ui::warn_line(&format!(
+            "Hot keys   {files} password file(s) on disk: any program running as you, an agent with a shell included, can read them and use the keys."
+        )));
+        if std::io::IsTerminal::is_terminal(&std::io::stdin())
+            && ui::yes("Encrypt them with your hot-key password and delete the files now (uvsign hot-keys lock)?", true)
+        {
+            lock_hot_keys(ctx).await?;
+        }
+    }
     let newer = if ctx.cfg.update_check || ctx.cfg.auto_update {
         match update_source(ctx) {
             Some(src) => update::daily(&src, &ctx.home, ops::now()).await,
@@ -376,6 +452,78 @@ async fn status(ctx: &Ctx, as_json: bool) -> Result<i32, Fail> {
     Ok(0)
 }
 
+/// Binds the hot keys to the main address, moves keys off their password files, seals the burner
+/// records of a first migration, and offers a new agent key: keys that had a password file must
+/// count as exposed.
+async fn lock_hot_keys(ctx: &Ctx) -> Result<(), Fail> {
+    let first = ops::first_migration(ctx);
+    if !crate::seal::exists(&ctx.home) && !first {
+        println!("{}", ui::fail_line("The hot-key binding file is missing, but hot keys or sealed burners exist: another program may have removed it."));
+        println!("  {}", ui::dim("You can bind again; no burner record is sealed again, so close those burners and fund new ones."));
+    }
+    setup::hot_bind(ctx).await.map_err(|e| fail(format!("Nothing changed: {e}."), "Run uvsign hot-keys lock in a terminal."))?;
+    let pw = ctx.hot.lock().unwrap().as_ref().map(|u| u.password.clone()).expect("set above");
+    let mut failed = false;
+    let migrated = ops::lock_hot_keys(ctx, &pw);
+    for (path, r) in &migrated {
+        match r {
+            Ok(a) => println!("{}", ui::ok_line(&format!("{a} locked; its password file is deleted"))),
+            Err(e) => {
+                failed = true;
+                println!("{}", ui::fail_line(&format!("{}: {}", path.display(), e.reason())));
+            }
+        }
+    }
+    for (b, r) in ops::seal_burners(ctx, first) {
+        let fields = format!(
+            "chain {}, pays back to {}, expires {}, unpriced swaps {}",
+            b.chain_id,
+            b.funder,
+            ui::utc(b.expires),
+            if b.allow_unpriced { "ALLOWED" } else { "refused" }
+        );
+        let line = match r {
+            ops::Record::SealedNow => ui::ok_line(&format!("Burner {} sealed: {fields}. Check these are yours.", b.address)),
+            ops::Record::Tampered => ui::fail_line(&format!(
+                "Burner {} TAMPERED: its record no longer matches its seal ({fields}). uvsign will not swap with it; uvsign burner close {} returns its funds to your main address.",
+                b.address, b.address
+            )),
+            ops::Record::Unsealed => ui::fail_line(&format!(
+                "Burner {} has no seal ({fields}). uvsign will not swap with it; uvsign burner close {} returns its funds to your main address.",
+                b.address, b.address
+            )),
+            ops::Record::OtherFunder => {
+                ui::fail_line(&format!("Burner {} pays back to {}, not your main address; uvsign will not sign for it.", b.address, b.funder))
+            }
+        };
+        println!("{line}");
+    }
+    if failed {
+        return Err(fail("Some hot keys were not locked.", "Their password files are kept; check the errors above, then run uvsign hot-keys lock again."));
+    }
+    if migrated.is_empty() {
+        println!("{}", ui::ok_line("No hot-key password files on disk; hot keys are bound to your main address."));
+        return Ok(());
+    }
+    println!("  {}", ui::dim("uvsign now asks for the hot-key password once per run, on the confirm page or in the terminal."));
+    println!("{}", ui::warn_line("These keys had their password in a file, so any program that ran as you could have copied them. Treat them as exposed:"));
+    println!("  {}", ui::dim("close old burners (uvsign burner close; funds go back to your main address) and fund new ones;"));
+    println!("  {}", ui::dim("use a new agent key, sign new limits for it, and revoke the old budgets."));
+    let agent_moved = migrated.iter().any(|(p, r)| r.is_ok() && *p == ops::agent_key(ctx).key);
+    if agent_moved && std::io::IsTerminal::is_terminal(&std::io::stdin()) && ui::yes("Replace the agent key with a new one now?", true) {
+        let (old, new) = ops::agent_key_replace(ctx).map_err(|r| fail(r.reason, ""))?;
+        println!("{}", ui::ok_line(&format!("New agent key {new}")));
+        println!(
+            "  {}",
+            ui::dim(&format!(
+                "The old key {old} is kept in {} with its gas money. Ask your agent to revoke its budgets and set up new ones.",
+                ctx.home.join(format!("agent-retired-{old:#x}")).display()
+            ))
+        );
+    }
+    Ok(())
+}
+
 fn short(a: Address) -> String {
     let s = a.to_string();
     format!("{}…{}", &s[..6], &s[s.len() - 4..])
@@ -388,7 +536,7 @@ fn short_hash(s: &str) -> String {
 async fn online(ctx: &Ctx, chain: &chains::Chain, action: &Action, from: Option<Address>) -> Result<(Vec<String>, Vec<String>), verify::Refusal> {
     let rpc = ctx.rpc(chain);
     ops::check_rpc(&rpc, chain).await?;
-    let (mut checks, mut warns) = (vec!["your RPC is on this chain".to_string()], vec![]);
+    let (mut checks, mut warns) = (vec!["your RPC is on this chain and up to date".to_string()], vec![]);
     let to_router = match action {
         Action::Swap(_) | Action::Redeem { .. } => true,
         Action::Approve { spender, amount, .. } => *spender == chain.router && !amount.is_zero(),
@@ -407,6 +555,7 @@ async fn online(ctx: &Ctx, chain: &chains::Chain, action: &Action, from: Option<
     if let Action::Swap(s) | Action::Redeem { swap: s, .. } = action {
         let p = crate::price::assess(
             &rpc,
+            ctx.reference_rpc(chain).as_ref(),
             chain,
             s,
             ctx.cfg.price_tolerance_bps,
@@ -587,7 +736,11 @@ async fn burner(a: &mut Args) -> Result<i32, Fail> {
                 return Err(fail("A burner can live at most 30 days.", "Use a shorter --expires."));
             }
             let allow_unpriced = a.flag("--allow-unpriced");
-            let plan = ops::BurnerPlan { chain, token, amount, gas, expires: ops::now() + dur, allow_unpriced };
+            let password_file = a.flag("--password-file");
+            if !password_file {
+                setup::hot_password_for_new(&ctx).await.map_err(|e| fail(format!("No burner: {e}."), "Run it again in a terminal, or add --password-file."))?;
+            }
+            let plan = ops::BurnerPlan { chain, token, amount, gas, expires: ops::now() + dur, allow_unpriced, password_file };
             let r = ops::burner_new(&ctx, plan)
                 .await
                 .map_err(|r| fail(format!("No burner: {}.", r.reason), "Nothing was moved unless the summary above says so."))?;

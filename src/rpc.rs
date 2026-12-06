@@ -150,6 +150,11 @@ impl Rpc {
         q(&self.raw("eth_chainId", json!([])).await?)?.try_into().map_err(|_| RpcError::BadAnswer)
     }
 
+    pub async fn latest_block_time(&self) -> Result<u64, RpcError> {
+        let block = self.raw("eth_getBlockByNumber", json!(["latest", false])).await?;
+        q(&block["timestamp"])?.try_into().map_err(|_| RpcError::BadAnswer)
+    }
+
     pub async fn nonce(&self, a: Address) -> Result<u64, RpcError> {
         q(&self.raw("eth_getTransactionCount", json!([a, "pending"])).await?)?.try_into().map_err(|_| RpcError::BadAnswer)
     }

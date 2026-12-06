@@ -1,5 +1,33 @@
 # Changelog
 
+## 0.2.5 (2026-12-06)
+
+- Hot keys (agent key, burners) no longer keep their password in a file. They share a hot-key password
+  that uvsign asks for once per run, on the confirm page or in the terminal, and keeps in memory only.
+  New hot keystores use scrypt n = 2^18. `--password-file` keeps the old behaviour for unattended use,
+  with a warning on the pages that give such a key power.
+- Hot keys are bound to your main address, signed by your main wallet on the confirm page. Moving the
+  binding shows the change, asks you to type the end of the new address, and needs both the old and
+  the new wallet's signature. Burner records are sealed with the hot-key password: a burner whose
+  record was edited no longer swaps, one whose funder was edited cannot be closed by uvsign, and
+  burner funds only go to your main address.
+- `uvsign hot-keys lock` (also offered by `uvsign status`) moves existing keys off their password files,
+  seals the records of burners from 0.2.4 once (only if their password files open their keys), and
+  lists their fields to check. It never re-seals an edited record. Keys from 0.2.4 and older must count as exposed: close old burners, and take the new
+  agent key it offers, then sign new limits and revoke the old ones.
+- New main keystores use scrypt n = 2^18; `uvsign keystore strengthen` re-encrypts an existing one
+  (optional, same password; only the file's permissions are changed, not its folder's).
+- Your main wallet signs an approval of the security-relevant settings (RPCs, server, routers, address,
+  signer, keystore path, price limits, agent unpriced swaps). If they change, nothing is signed until
+  you approve the change on the confirm page, which lists what changed and warns about unusual values.
+- With your own RPC configured, Chainlink prices, the sequencer status and the chain id are also read
+  from uvsign's built-in RPC; prices that differ by more than 0.5% are refused, and the floor uses the
+  stricter of the two. An RPC whose latest block is more than two minutes old is refused.
+- Confirm pages show a request id that the agent's answer repeats (this does not authenticate a page
+  against the agent itself); the launcher file is deleted once the page loads.
+- On Linux no uvsign command can be read by other processes of the same user (non-dumpable); on macOS
+  debuggers cannot attach. `unpriced_max_usd` must be a finite, non-negative number.
+
 ## 0.2.4 (2026-12-06)
 
 - Prebuilt, signed binaries for Linux x86_64/aarch64 (static), macOS arm64/x86_64 and Windows x64, with

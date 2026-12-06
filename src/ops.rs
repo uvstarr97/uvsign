@@ -6,16 +6,20 @@ use crate::{
     keys::{self, HotKey, KeyError, Signer, Unsigned},
     limits, price,
     rpc::{Rpc, RpcError},
+    seal::{self, Unlocked},
+    settings::{self, Settings},
     ui,
     verify::{self, Action, Refusal, Role, Tx},
 };
 use alloy_consensus::{TxEip1559, TxEip7702};
 use alloy_eips::eip7702::Authorization;
 use alloy_primitives::{Address, Bytes, Signature, TxKind, B256, U256};
+use alloy_signer_local::PrivateKeySigner;
 use alloy_sol_types::SolCall;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::{collections::HashMap, path::PathBuf, time::Duration};
+use std::{collections::HashMap, path::PathBuf, sync::Arc, time::Duration};
+use zeroize::Zeroizing;
 
 const fn no(code: &'static str, reason: &'static str) -> Refusal {
     Refusal { code, reason }
@@ -59,6 +63,24 @@ pub const BUDGET_MISSING: Refusal = no("LIMITS_BUDGET_MISSING", "every token the
 pub const ALLOWANCE_ABOVE_BUDGET: Refusal =
     no("ALLOWANCE_ABOVE_BUDGET", "your current UvRouter allowance for a budgeted token is above its budget; lower or revoke it first, then sign the limits");
 pub const BUDGET_NOT_SET: Refusal = no("BUDGET_NOT_SET", "after the budget approvals, your UvRouter allowance is not the budget; the limits were not signed");
+pub const RPC_STALE: Refusal = no("RPC_STALE", "the configured RPC's latest block is more than two minutes old; it is behind or not telling the truth");
+pub const SETTINGS_REJECTED: Refusal =
+    no("SETTINGS_NOT_APPROVED", "uvsign's settings are not approved by your wallet, and you did not approve them on the confirm page; nothing was signed");
+pub const SETTINGS_UNAPPROVED: Refusal = no(
+    "SETTINGS_NOT_APPROVED",
+    "uvsign's settings changed since your wallet last approved them; the next signature that has a person watching asks you to approve them",
+);
+pub const HOT_ANCHOR: Refusal = no(
+    "HOT_KEYS_OTHER_ADDRESS",
+    "the main address in config.toml is not the one your hot keys are bound to; nothing was signed. If you changed it yourself, run uvsign hot-keys lock in a terminal to bind them to it",
+);
+pub const NO_HOT_AUTH: Refusal =
+    no("NO_HOT_KEY_PASSWORD", "no hot-key password is set up in this uvsign home (or its file was removed); run uvsign hot-keys lock in a terminal");
+pub const BURNER_FUNDER: Refusal = no("BURNER_FUNDER", "this burner's funder is not your main address; uvsign returns burner funds only to your main address");
+pub const PASS_FILE_WARNING: &str =
+    "This key's password is stored in a file next to it, so any program running as you can use the key. Run uvsign hot-keys lock to remove the file.";
+/// A node this far behind is broken or lying.
+pub const MAX_BLOCK_AGE_SECS: u64 = 120;
 pub const NO_ALLOWANCE_FN: Refusal = no("LIMITS_TOKEN", "a budgeted token has no ERC-20 allowance()");
 
 pub fn now() -> u64 {
@@ -91,6 +113,35 @@ pub struct BurnerState {
     pub pending_funding: bool,
     #[serde(default)]
     pub funding_txs: Vec<B256>,
+    /// HMAC under the hot-key password over the fields a swap depends on.
+    #[serde(default)]
+    pub seal: Option<B256>,
+    /// HMAC over where the funds go back to; all that closing or sweeping needs.
+    #[serde(default)]
+    pub payback_seal: Option<B256>,
+}
+
+impl BurnerState {
+    fn sealed_bytes(&self) -> Vec<u8> {
+        [self.address.as_slice(), &self.chain_id.to_be_bytes(), self.funder.as_slice(), &self.expires.to_be_bytes(), &[self.allow_unpriced as u8]].concat()
+    }
+
+    fn payback_bytes(&self) -> Vec<u8> {
+        [self.address.as_slice(), &self.chain_id.to_be_bytes(), self.funder.as_slice()].concat()
+    }
+
+    pub fn seal_with(&mut self, k: &seal::Key) {
+        self.seal = Some(k.mac("burner", &self.sealed_bytes()));
+        self.payback_seal = Some(k.mac("payback", &self.payback_bytes()));
+    }
+
+    pub fn sealed_by(&self, k: &seal::Key) -> bool {
+        self.seal.is_some_and(|m| k.verify("burner", &self.sealed_bytes(), &m)) && self.payback_sealed_by(k)
+    }
+
+    pub fn payback_sealed_by(&self, k: &seal::Key) -> bool {
+        self.payback_seal.is_some_and(|m| k.verify("payback", &self.payback_bytes(), &m))
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -165,14 +216,125 @@ pub fn set_agent_unpriced(ctx: &Ctx, on: bool) -> Result<(), Refusal> {
     }
 }
 
-pub fn agent_key_new(ctx: &Ctx) -> Result<Address, Refusal> {
+/// Every hot key on disk: the agent key and all burner keys.
+pub fn hot_keys(ctx: &Ctx) -> Vec<HotKey> {
+    let mut v = vec![];
+    let a = agent_key(ctx);
+    if a.exists() {
+        v.push(a);
+    }
+    let Ok(rd) = std::fs::read_dir(ctx.burners_dir()) else { return v };
+    let mut names: Vec<String> = rd.filter_map(|e| e.ok()?.file_name().to_str()?.strip_suffix(".key.json").map(String::from)).collect();
+    names.sort();
+    v.extend(names.iter().map(|n| HotKey::at(&ctx.burners_dir(), n)));
+    v
+}
+
+/// The password a new hot key is encrypted with: `None` only when the user asked for a `.pass` file.
+fn new_key_password(ctx: &Ctx, password_file: bool) -> Result<Option<Zeroizing<String>>, Refusal> {
+    if password_file {
+        return Ok(None);
+    }
+    ctx.hot.lock().unwrap().as_ref().map(|u| Some(u.password.clone())).ok_or(key_err(KeyError::Locked))
+}
+
+/// Sets up the hot-key password (or checks it, if one exists) and binds the hot keys to `anchor`.
+/// `binding` is the main wallet's signature of `seal::binding_message(salt, anchor)`.
+/// A move of the binding also needs `from_old`, the bound wallet's signature of
+/// `seal::rebind_message`; burners that paid back to the old address then pay back to the new one.
+pub fn hot_setup(ctx: &Ctx, password: &str, anchor: Address, log_n: u8, salt: B256, binding: &[u8], from_old: &[u8]) -> Result<(), KeyError> {
+    let key = if seal::exists(&ctx.home) {
+        let (k, bound) = seal::open_key(&ctx.home, password)?;
+        if bound != Some(anchor) {
+            seal::rebind(&ctx.home, &k, anchor, binding, from_old)?;
+            let old = bound.ok_or(KeyError::Tampered)?;
+            for mut b in burners(ctx).into_iter().filter(|b| !b.closed && b.funder == old && b.payback_sealed_by(&k)) {
+                let whole = b.sealed_by(&k);
+                b.funder = anchor;
+                if whole {
+                    b.seal_with(&k);
+                } else {
+                    b.payback_seal = Some(k.mac("payback", &b.payback_bytes()));
+                }
+                let _ = write_json(&burner_path(ctx, b.address), &b);
+            }
+        }
+        k
+    } else {
+        seal::create(&ctx.home, password, anchor, log_n, salt, binding)?
+    };
+    *ctx.hot.lock().unwrap() = Some(Unlocked { password: Zeroizing::new(password.to_string()), key, anchor });
+    Ok(())
+}
+
+/// Checks the hot-key password and keeps it for this run.
+pub fn hot_unlock(ctx: &Ctx, password: &str) -> Result<Unlocked, KeyError> {
+    let (key, anchor) = seal::open(&ctx.home, password)?;
+    let u = Unlocked { password: Zeroizing::new(password.to_string()), key, anchor };
+    *ctx.hot.lock().unwrap() = Some(u.clone());
+    Ok(u)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Record {
+    SealedNow,
+    Unsealed,
+    Tampered,
+    OtherFunder,
+}
+
+/// True only for a home from before hot-key passwords: no binding, no sealed record, and every
+/// hot key still with its `.pass` file. Anything else without a binding was tampered with.
+pub fn first_migration(ctx: &Ctx) -> bool {
+    !seal::exists(&ctx.home)
+        && burners(ctx).iter().all(|b| b.seal.is_none() && b.payback_seal.is_none())
+        && hot_keys(ctx).iter().all(|k| k.has_pass_file() && keys::keystore_log_n(&k.key).is_some_and(|n| n < keys::HOT_LOG_N) && k.open(None).is_ok())
+}
+
+/// Open burner records that do not carry a valid seal. With `first` (see `first_migration`) the
+/// unsealed ones paying back to the bound address are sealed; a broken seal never is.
+pub fn seal_burners(ctx: &Ctx, first: bool) -> Vec<(BurnerState, Record)> {
+    let Some(u) = ctx.hot.lock().unwrap().clone() else { return vec![] };
+    let mut out = vec![];
+    for mut b in burners(ctx).into_iter().filter(|b| !b.closed && !b.sealed_by(&u.key)) {
+        let r = match (b.seal.or(b.payback_seal), b.funder == u.anchor) {
+            (Some(_), _) => Record::Tampered,
+            (None, false) => Record::OtherFunder,
+            (None, true) if first => {
+                b.seal_with(&u.key);
+                match write_json(&burner_path(ctx, b.address), &b) {
+                    Ok(()) => Record::SealedNow,
+                    Err(_) => Record::Unsealed,
+                }
+            }
+            (None, true) => Record::Unsealed,
+        };
+        out.push((b, r));
+    }
+    out
+}
+
+pub fn agent_key_new(ctx: &Ctx, password_file: bool) -> Result<Address, Refusal> {
     let k = agent_key(ctx);
     if k.exists() {
         return agent_address(ctx).ok_or(key_err(KeyError::Io));
     }
-    let a = k.create().map_err(key_err)?;
+    let pw = new_key_password(ctx, password_file)?;
+    let a = k.create(pw.as_deref().map(String::as_str)).map_err(key_err)?;
     keys::write_private(&ctx.agent_dir().join("address"), format!("{a:#x}\n").as_bytes()).map_err(|_| key_err(KeyError::Io))?;
     Ok(a)
+}
+
+/// Moves the agent key aside and makes a new one; budgets for the old key stop working here.
+pub fn agent_key_replace(ctx: &Ctx) -> Result<(Address, Address), Refusal> {
+    let old = agent_address(ctx).ok_or(NO_AGENT)?;
+    new_key_password(ctx, false)?;
+    let dir = ctx.home.join(format!("agent-retired-{old:#x}"));
+    keys::private_dir(&dir).map_err(|_| key_err(KeyError::Io))?;
+    let k = agent_key(ctx);
+    k.rename_to(&HotKey::at(&dir, "agent")).map_err(key_err)?;
+    std::fs::rename(ctx.agent_dir().join("address"), dir.join("address")).map_err(|_| key_err(KeyError::Io))?;
+    Ok((old, agent_key_new(ctx, false)?))
 }
 
 pub fn delegations(ctx: &Ctx) -> Vec<StoredDelegation> {
@@ -236,6 +398,11 @@ pub fn delegation_allows_unpriced(ctx: &Ctx, chain_id: u64, hash: B256) -> bool 
     delegations(ctx).iter().any(|d| d.chain_id == chain_id && d.hash == hash && d.allow_unpriced)
 }
 
+/// The delegation record's flag is a plain file; the approved agent flag must allow it too.
+pub fn agent_may_swap_unpriced(ctx: &Ctx, chain_id: u64, hash: B256) -> bool {
+    delegation_allows_unpriced(ctx, chain_id, hash) && current_settings(ctx).agent_allows_unpriced && settings_approved(ctx)
+}
+
 pub fn store_delegation(ctx: &Ctx, d: &StoredDelegation) -> Result<(), Refusal> {
     write_json(&delegation_path(ctx, d.chain_id, d.hash), d)
 }
@@ -248,6 +415,9 @@ fn token_in_live_budget(ctx: &Ctx, chain_id: u64, owner: Address, token: Address
 pub async fn check_rpc(rpc: &Rpc, chain: &Chain) -> Result<(), Refusal> {
     if rpc.chain_id().await? != chain.id {
         return Err(RPC_CHAIN);
+    }
+    if rpc.latest_block_time().await?.saturating_add(MAX_BLOCK_AGE_SECS) < now() {
+        return Err(RPC_STALE);
     }
     Ok(())
 }
@@ -376,20 +546,228 @@ fn show_review(ctx: &Ctx, p: &Prompt) {
     eprint!("{}", ui::boxed(&p.title, &lines));
 }
 
+fn page_shower(ctx: &Ctx) -> impl Fn(String) + Clone + Send + 'static {
+    let open = ctx.cfg.open_browser;
+    let sink = ctx.confirm_url_sink.clone();
+    let home = ctx.home.clone();
+    move |u: String| match &sink {
+        Some(f) => f(u),
+        None => confirm::open_in_browser(&u, &home, open),
+    }
+}
+
+fn page_timeout(ctx: &Ctx) -> Duration {
+    Duration::from_secs(ctx.cfg.confirm_timeout_secs.clamp(5, 3600))
+}
+
+async fn open_hot(k: &Arc<HotKey>, pw: Option<Zeroizing<String>>) -> Result<PrivateKeySigner, KeyError> {
+    let k = k.clone();
+    tokio::task::spawn_blocking(move || k.open(pw.as_deref().map(String::as_str))).await.map_err(|_| KeyError::Io)?
+}
+
+/// The hot-key password from memory, or asked once per run (terminal, or the confirm page
+/// showing `ask`). Without `ask` it never asks.
+async fn unlock(ctx: &Ctx, ask: Option<Prompt>) -> Result<Unlocked, Refusal> {
+    if let Some(u) = ctx.hot.lock().unwrap().clone() {
+        return Ok(u);
+    }
+    if !seal::exists(&ctx.home) {
+        return Err(NO_HOT_AUTH);
+    }
+    let Some(mut p) = ask else { return Err(key_err(KeyError::Locked)) };
+    if ctx.tor_problem().is_some() {
+        return Err(TOR_CONFIG);
+    }
+    for attempt in 0..3 {
+        let pw = if ctx.interactive {
+            let label = if attempt > 0 { "Wrong password. Hot-key password" } else { "Hot-key password" };
+            let label = label.to_string();
+            tokio::task::spawn_blocking(move || crate::setup::ask_secret(&label, false)).await.ok().flatten().ok_or(key_err(KeyError::Locked))?
+        } else {
+            let _slot = ctx.page_slot.clone().try_lock_owned().map_err(|_| ANOTHER_PENDING)?;
+            p.mode = Mode::Unlock;
+            p.notice = (attempt > 0).then_some("The password was wrong. Try again.");
+            match confirm::confirm(with_request(ctx, p.clone()), page_timeout(ctx), Some(ctx.home.clone()), page_shower(ctx)).await {
+                Outcome::Approved { password: Some(pw) } => pw,
+                Outcome::TimedOut => return Err(TIMED_OUT),
+                _ => return Err(REJECTED),
+            }
+        };
+        let c = ctx.clone();
+        match tokio::task::spawn_blocking(move || hot_unlock(&c, &pw)).await.map_err(|_| key_err(KeyError::Io))? {
+            Ok(u) => return Ok(u),
+            Err(KeyError::WrongPassword) => continue,
+            Err(KeyError::Missing) => return Err(NO_HOT_AUTH),
+            Err(e) => return Err(key_err(e)),
+        }
+    }
+    Err(key_err(KeyError::WrongPassword))
+}
+
+/// Opens a hot key with its `.pass` file if the user chose one. Otherwise the hot keys must be
+/// bound to the configured main address, its wallet must have approved the settings, and a
+/// burner's record must carry the seal of the hot-key password.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Need {
+    /// A swap or approval: every sealed field.
+    Whole,
+    /// Returning funds: only where they go.
+    Payback,
+}
+
+async fn hot_signer(ctx: &Ctx, k: HotKey, expect: Address, burner: Option<(&BurnerState, Need)>, ask: Option<Prompt>) -> Result<Signer, Refusal> {
+    let k = Arc::new(k);
+    let s = if k.has_pass_file() {
+        open_hot(&k, None).await
+    } else {
+        let u = unlock(ctx, ask).await?;
+        if ctx.user() != Some(u.anchor) {
+            return Err(HOT_ANCHOR);
+        }
+        if !settings_approved(ctx) {
+            return Err(SETTINGS_UNAPPROVED);
+        }
+        let ok = match burner {
+            Some((b, Need::Whole)) => b.sealed_by(&u.key),
+            Some((b, Need::Payback)) => b.payback_sealed_by(&u.key),
+            None => true,
+        };
+        if !ok {
+            return Err(key_err(KeyError::Tampered));
+        }
+        open_hot(&k, Some(u.password)).await
+    }
+    .map_err(key_err)?;
+    if s.address() != expect {
+        return Err(key_err(KeyError::WrongAddress));
+    }
+    Ok(Signer::Local(s))
+}
+
+fn with_request(ctx: &Ctx, mut p: Prompt) -> Prompt {
+    if let Some(id) = &ctx.request_id {
+        p.rows.insert(0, ("Request".into(), id.clone()));
+    }
+    p
+}
+
+fn unlock_prompt(what: &str, rows: Vec<(String, String)>, checks: Vec<String>, warnings: Vec<String>) -> Prompt {
+    Prompt {
+        title: format!("Unlock hot keys to sign with {what}"),
+        headline: Some(
+            "Your hot keys (agent key, burners) are locked. Type your hot-key password to let uvsign use them until it stops; it is kept in memory only. This also approves the transaction below."
+                .into(),
+        ),
+        rows,
+        checks,
+        warnings,
+        notice: None,
+        mode: Mode::Unlock,
+    }
+}
+
+pub fn current_settings(ctx: &Ctx) -> Settings {
+    Settings::of(&ctx.cfg, agent_allows_unpriced(ctx))
+}
+
+pub fn settings_approved(ctx: &Ctx) -> bool {
+    matches!(settings::status(&ctx.home, &current_settings(ctx)), settings::Status::Approved)
+}
+
+/// Before any signature: the settings must be the ones the main wallet last signed, or the user
+/// approves them now on the confirm page and the main wallet signs them.
+pub async fn settings_guard(ctx: &Ctx, chain_id: u64) -> Result<(), Refusal> {
+    let cur = current_settings(ctx);
+    let (headline, mut rows) = match settings::status(&ctx.home, &cur) {
+        settings::Status::Approved => return Ok(()),
+        settings::Status::Changed(old) => (
+            "uvsign's settings CHANGED since you last approved them. If you did not change them yourself, reject: another program on this computer may have.",
+            Settings::diff(&old, &cur),
+        ),
+        settings::Status::Unapproved => (
+            "Your wallet has not approved these uvsign settings (first use of this version, or the approval file was changed or removed). Check every line before you approve.",
+            cur.rows(),
+        ),
+    };
+    rows.push(("Fingerprint".into(), format!("{:#x}", cur.fingerprint())));
+    let msg = cur.message();
+    let p = Prompt {
+        title: "Approve uvsign settings".into(),
+        headline: Some(headline.into()),
+        rows,
+        checks: vec!["your wallet signs this approval as a message; no transaction is sent".into()],
+        warnings: cur.warnings(),
+        notice: None,
+        mode: Mode::Device,
+    };
+    let sig = main_wallet_message(ctx, chain_id, p, &msg).await.map_err(|e| if e == REJECTED { SETTINGS_REJECTED } else { e })?;
+    settings::record(&ctx.home, &cur, &sig).map_err(|_| BAD_SIGNATURE)
+}
+
+/// The main wallet's EIP-191 signature of `msg`, after the person approves `p`.
+async fn main_wallet_message(ctx: &Ctx, chain_id: u64, p: Prompt, msg: &str) -> Result<Vec<u8>, Refusal> {
+    let steps = vec![json!({"kind": "msg", "data": format!("0x{}", hex::encode(msg.as_bytes()))})];
+    let sig: Vec<u8> = match approve_human(ctx, chain_id, p, steps).await? {
+        Approval::Signer(s) => s.sign_message(msg.as_bytes()).await.map_err(key_err)?.as_bytes().to_vec(),
+        Approval::Wallet(r) => r[0].parse::<Bytes>().map_err(|_| BAD_SIGNATURE)?.to_vec(),
+    };
+    let user = ctx.user().ok_or(NO_ADDRESS)?;
+    match Signature::try_from(&sig[..]).ok().and_then(|s| s.recover_address_from_msg(msg).ok()) {
+        Some(a) if a == user => Ok(sig),
+        _ => Err(BAD_SIGNATURE),
+    }
+}
+
+/// The wallet the hot keys are bound to now (`old`, through `old_ctx`) agrees to move them.
+pub async fn sign_rebind(old_ctx: &Ctx, salt: B256, new: Address) -> Result<Vec<u8>, Refusal> {
+    let old = old_ctx.user().ok_or(NO_ADDRESS)?;
+    let p = Prompt {
+        title: "Move hot keys to another wallet".into(),
+        headline: Some(format!(
+            "CHANGE where hot-key funds go: {old} → {new}. Sign with the wallet the hot keys are bound to now ({old}). If you did not ask for this, reject."
+        )),
+        rows: vec![("From (sign with this one)".into(), old.to_string()), ("To".into(), new.to_string())],
+        checks: vec!["your wallet signs this as a message; no transaction is sent".into()],
+        warnings: vec![],
+        notice: None,
+        mode: Mode::Device,
+    };
+    main_wallet_message(old_ctx, crate::chains::BASE.id, p, &seal::rebind_message(&salt, old, new)).await
+}
+
+/// The main wallet signs that the hot keys are bound to it (`seal::binding_message`).
+pub async fn sign_binding(ctx: &Ctx, salt: B256, old: Option<Address>) -> Result<Vec<u8>, Refusal> {
+    let anchor = ctx.user().ok_or(NO_ADDRESS)?;
+    let headline = match old {
+        Some(o) if o != anchor => format!(
+            "CHANGE where hot-key funds go: {o} → {anchor}. Burner funds would then go to the new address. If you did not change your main address yourself, reject."
+        ),
+        _ => format!("Bind your hot keys (agent key, burners) to your main address {anchor}: burner funds will only ever be returned to it."),
+    };
+    let mut rows = vec![("Main address".to_string(), anchor.to_string())];
+    if let Some(o) = old.filter(|o| *o != anchor) {
+        rows.push(("Bound until now".into(), o.to_string()));
+    }
+    let p = Prompt {
+        title: "Bind hot keys to your main wallet".into(),
+        headline: Some(headline),
+        rows,
+        checks: vec!["your wallet signs this as a message; no transaction is sent".into()],
+        warnings: vec![],
+        notice: None,
+        mode: Mode::Device,
+    };
+    main_wallet_message(ctx, crate::chains::BASE.id, p, &seal::binding_message(&salt, anchor)).await
+}
+
 pub async fn approve_human(ctx: &Ctx, chain_id: u64, mut p: Prompt, steps: Vec<Value>) -> Result<Approval, Refusal> {
     let user = ctx.user().ok_or(NO_ADDRESS)?;
     if ctx.tor_problem().is_some() {
         return Err(TOR_CONFIG);
     }
     let _slot = ctx.page_slot.clone().try_lock_owned().map_err(|_| ANOTHER_PENDING)?;
-    let timeout = Duration::from_secs(ctx.cfg.confirm_timeout_secs.clamp(5, 3600));
-    let open = ctx.cfg.open_browser;
-    let sink = ctx.confirm_url_sink.clone();
-    let home = ctx.home.clone();
-    let show = move |u: String| match &sink {
-        Some(f) => f(u),
-        None => confirm::open_in_browser(&u, &home, open),
-    };
+    let timeout = page_timeout(ctx);
+    let show = page_shower(ctx);
     show_review(ctx, &p);
     let wait = |ctx: &Ctx| {
         if ctx.interactive {
@@ -407,7 +785,7 @@ pub async fn approve_human(ctx: &Ctx, chain_id: u64, mut p: Prompt, steps: Vec<V
                 p.mode = Mode::Password;
                 p.notice = (attempt > 0).then_some("The password was wrong. Try again.");
                 wait(ctx);
-                match confirm::confirm(p.clone(), timeout, show.clone()).await {
+                match confirm::confirm(with_request(ctx, p.clone()), timeout, Some(ctx.home.clone()), show.clone()).await {
                     Outcome::Approved { password: Some(pw) } => {
                         let path = path.clone();
                         let r = tokio::task::spawn_blocking(move || keys::open_keystore(&path, &pw)).await.map_err(|_| key_err(KeyError::Io))?;
@@ -426,7 +804,7 @@ pub async fn approve_human(ctx: &Ctx, chain_id: u64, mut p: Prompt, steps: Vec<V
         SignerKind::Ledger | SignerKind::Trezor => {
             p.mode = Mode::Device;
             wait(ctx);
-            match confirm::confirm(p, timeout, show.clone()).await {
+            match confirm::confirm(with_request(ctx, p), timeout, Some(ctx.home.clone()), show.clone()).await {
                 Outcome::Approved { .. } => {}
                 o => return Err(outcome(o)),
             }
@@ -442,7 +820,7 @@ pub async fn approve_human(ctx: &Ctx, chain_id: u64, mut p: Prompt, steps: Vec<V
         SignerKind::Browser => {
             p.mode = Mode::Wallet { from: user, chain_id, steps };
             wait(ctx);
-            match confirm::confirm(p, timeout, show.clone()).await {
+            match confirm::confirm(with_request(ctx, p), timeout, Some(ctx.home.clone()), show.clone()).await {
                 Outcome::Wallet { results } if !results.is_empty() => Ok(Approval::Wallet(results)),
                 Outcome::Wallet { .. } => Err(WALLET_EMPTY),
                 o => Err(outcome(o)),
@@ -537,6 +915,7 @@ where
     let home = ctx.home.clone();
     let id_for_sink = id.clone();
     let mut child = ctx.clone();
+    child.request_id = Some(id.clone());
     child.confirm_url_sink = Some(std::sync::Arc::new(move |url: String| {
         pending.lock().unwrap().insert(id_for_sink.clone(), json!({"id": id_for_sink, "status": "pending", "since": now()}));
         if let Some(tx) = first_tx.lock().unwrap().take() {
@@ -569,7 +948,7 @@ where
         Ok(()) => json!({
             "status": "pending",
             "id": id,
-            "next": "uvsign opened a confirm page for the user in their browser. Tell the user to check it and approve or reject there. Call confirm_status with this id until the status is approved, rejected, expired or failed.",
+            "next": "uvsign opened a confirm page for the user in their browser. Tell the user to check it and approve or reject there, and that the page shows this same request id. Call confirm_status with this id until the status is approved, rejected, expired or failed.",
         }),
         Err(_) => match task.await {
             Ok(Ok(v)) => v,
@@ -619,6 +998,7 @@ async fn sign_and_send_inner(ctx: &Ctx, args: &Value) -> Result<Value, Refusal> 
     let signed: Vec<B256> = delegations(ctx).iter().filter(|d| d.chain_id == chain.id && d.expiry > t).map(|d| d.hash).collect();
     let role = match (&burner, agent) {
         (Some(b), _) if b.expires <= t => return Err(BURNER_EXPIRED),
+        (Some(b), _) if Some(b.funder) != ctx.user() => return Err(BURNER_FUNDER),
         (Some(b), _) => Role::Burner { burner: b.address, funder: b.funder },
         (None, Some(a)) if tx.from == Some(a) => Role::Agent { agent: a, signed: &signed },
         _ => Role::Main { user: ctx.user().ok_or(NO_ADDRESS)? },
@@ -629,6 +1009,7 @@ async fn sign_and_send_inner(ctx: &Ctx, args: &Value) -> Result<Value, Refusal> 
             return Err(DELEGATED_TOKEN);
         }
     }
+    settings_guard(ctx, chain.id).await?;
     let rpc = ctx.rpc(&chain);
     check_rpc(&rpc, &chain).await?;
     let to_router = match &action {
@@ -677,7 +1058,7 @@ async fn sign_and_send_inner(ctx: &Ctx, args: &Value) -> Result<Value, Refusal> 
                 ));
                 checks.push("within the spend cap you signed (read on chain from UvSpendCapEnforcer)".into());
             }
-            delegation_allows_unpriced(ctx, chain.id, *hash)
+            agent_may_swap_unpriced(ctx, chain.id, *hash)
         }
         _ => false,
     };
@@ -690,7 +1071,7 @@ async fn sign_and_send_inner(ctx: &Ctx, args: &Value) -> Result<Value, Refusal> 
             _ if hot => price::Who::Hot { max_usd, unpriced: None },
             _ => price::Who::Main { max_usd, allow_unpriced: args.get("allowUnpriced").and_then(Value::as_bool).unwrap_or(false) },
         };
-        let p = price::assess(&rpc, &chain, s, ctx.cfg.price_tolerance_bps, &who, t).await?;
+        let p = price::assess(&rpc, ctx.reference_rpc(&chain).as_ref(), &chain, s, ctx.cfg.price_tolerance_bps, &who, t).await?;
         checks.extend(p.checks);
         warnings.extend(p.warnings);
     }
@@ -738,10 +1119,11 @@ async fn sign_and_send_inner(ctx: &Ctx, args: &Value) -> Result<Value, Refusal> 
             }
         }
         Role::Agent { .. } => {
-            let k = agent_key(ctx);
-            let s = tokio::task::spawn_blocking(move || k.open()).await.map_err(|_| key_err(KeyError::Io))?.map_err(key_err)?;
+            let agent = agent_address(ctx).ok_or(NO_AGENT)?;
+            let ask = unlock_prompt("the agent key", rows.clone(), checks.clone(), warnings.clone());
+            let s = hot_signer(ctx, agent_key(ctx), agent, None, Some(ask)).await?;
             let _g = ctx.send_lock.lock().await;
-            (send_hot(&rpc, &chain, &Signer::Local(s), tx.to, tx.value, tx.data.clone(), tx.gas).await?, None)
+            (send_hot(&rpc, &chain, &s, tx.to, tx.value, tx.data.clone(), tx.gas).await?, None)
         }
         Role::Burner { burner: b, .. } => {
             if let (Action::Swap(sw), Some(mut st)) = (&action, burner.clone()) {
@@ -755,10 +1137,11 @@ async fn sign_and_send_inner(ctx: &Ctx, args: &Value) -> Result<Value, Refusal> 
                     write_json(&burner_path(ctx, st.address), &st)?;
                 }
             }
-            let k = burner_key(ctx, b);
-            let s = tokio::task::spawn_blocking(move || k.open()).await.map_err(|_| key_err(KeyError::Io))?.map_err(key_err)?;
+            let st = burner.as_ref().ok_or(BURNER_UNKNOWN)?;
+            let ask = unlock_prompt("a burner", rows.clone(), checks.clone(), warnings.clone());
+            let s = hot_signer(ctx, burner_key(ctx, b), b, Some((st, Need::Whole)), Some(ask)).await?;
             let _g = ctx.send_lock.lock().await;
-            (send_hot(&rpc, &chain, &Signer::Local(s), tx.to, tx.value, tx.data.clone(), tx.gas).await?, None)
+            (send_hot(&rpc, &chain, &s, tx.to, tx.value, tx.data.clone(), tx.gas).await?, None)
         }
     };
     let revoke = match &action {
@@ -795,7 +1178,6 @@ async fn sign_limits_inner(ctx: &Ctx, args: &Value) -> Result<Value, Refusal> {
     let built = args.get("limits").ok_or(BAD_INPUT)?;
     let owner = ctx.user().ok_or(NO_ADDRESS)?;
     let agent = agent_address(ctx).ok_or(NO_AGENT)?;
-    let allow_unpriced = agent_allows_unpriced(ctx);
     let mut d = limits::parse_delegation(built.get("delegation").ok_or(limits::BAD)?)?;
     d.signature = Bytes::new();
     let t = now();
@@ -827,6 +1209,8 @@ async fn sign_limits_inner(ctx: &Ctx, args: &Value) -> Result<Value, Refusal> {
             return Err(limits::AUTHORIZATION);
         }
     }
+    settings_guard(ctx, chain.id).await?;
+    let allow_unpriced = current_settings(ctx).agent_allows_unpriced;
     let rpc = ctx.rpc(&chain);
     check_rpc(&rpc, &chain).await?;
     check_df(&rpc, &chain).await?;
@@ -891,6 +1275,9 @@ async fn sign_limits_inner(ctx: &Ctx, args: &Value) -> Result<Value, Refusal> {
         if !code.is_empty() {
             warnings.push("Your account is currently EIP-7702-delegated to another contract; the upgrade replaces that.".into());
         }
+    }
+    if agent_key(ctx).has_pass_file() {
+        warnings.push(format!("Agent key: {PASS_FILE_WARNING}"));
     }
     if allow_unpriced && chain.enforcers.is_none() {
         rows.push(("Unpriced swaps".into(), "allowed".into()));
@@ -1020,6 +1407,7 @@ pub struct BurnerPlan {
     pub gas: U256,
     pub expires: u64,
     pub allow_unpriced: bool,
+    pub password_file: bool,
 }
 
 pub fn parse_duration(s: &str) -> Option<u64> {
@@ -1044,6 +1432,12 @@ pub async fn burner_new(ctx: &Ctx, plan: BurnerPlan) -> Result<Value, Refusal> {
     if chain.router.is_zero() {
         return Err(verify::NO_ROUTER);
     }
+    let pw = new_key_password(ctx, plan.password_file)?;
+    settings_guard(ctx, chain.id).await?;
+    let unlocked = ctx.hot.lock().unwrap().clone();
+    if !plan.password_file && unlocked.as_ref().map(|u| u.anchor) != Some(funder) {
+        return Err(HOT_ANCHOR);
+    }
     let rpc = ctx.rpc(&chain);
     check_rpc(&rpc, &chain).await?;
     let dec = match plan.token {
@@ -1055,7 +1449,7 @@ pub async fn burner_new(ctx: &Ctx, plan: BurnerPlan) -> Result<Value, Refusal> {
     };
     let tmp = format!("pending-{}", &keys::random_hex(8)[..]);
     let k = HotKey::at(&ctx.burners_dir(), &tmp);
-    let burner = k.create().map_err(key_err)?;
+    let burner = k.create(pw.as_deref().map(String::as_str)).map_err(key_err)?;
     let txs: Vec<Tx> = if plan.token == NATIVE {
         vec![Tx { chain_id: chain.id, from: Some(funder), to: burner, value: plan.amount + plan.gas, data: Bytes::new(), gas: Some(21_000) }]
     } else {
@@ -1118,7 +1512,8 @@ pub async fn burner_new(ctx: &Ctx, plan: BurnerPlan) -> Result<Value, Refusal> {
         format!("its own network fee is capped at {} per transaction", verify::fmt_short(U256::from(chain.hot_fee_cap_wei), Some(18))),
         "on expiry everything is swept back to you".into(),
     ];
-    let p = Prompt { title: "Fund a burner".into(), headline: Some(headline), rows, checks, warnings: vec![], notice: None, mode: Mode::Device };
+    let warnings = if plan.password_file { vec![format!("Burner: {PASS_FILE_WARNING}")] } else { vec![] };
+    let p = Prompt { title: "Fund a burner".into(), headline: Some(headline), rows, checks, warnings, notice: None, mode: Mode::Device };
     let steps = txs.iter().map(|t| json!({"kind": "tx", "tx": wallet_tx(t, funder)})).collect();
     let approval = match approve_human(ctx, chain.id, p, steps).await {
         Ok(a) => a,
@@ -1128,9 +1523,7 @@ pub async fn burner_new(ctx: &Ctx, plan: BurnerPlan) -> Result<Value, Refusal> {
         }
     };
     // Funding may be broadcast from here on: never delete the key.
-    let fin = burner_key(ctx, burner);
-    std::fs::rename(&k.key, &fin.key).map_err(|_| key_err(KeyError::Io))?;
-    std::fs::rename(&k.pass, &fin.pass).map_err(|_| key_err(KeyError::Io))?;
+    k.rename_to(&burner_key(ctx, burner)).map_err(key_err)?;
     let mut st = BurnerState {
         address: burner,
         chain_id: chain.id,
@@ -1143,7 +1536,12 @@ pub async fn burner_new(ctx: &Ctx, plan: BurnerPlan) -> Result<Value, Refusal> {
         closed: false,
         pending_funding: true,
         funding_txs: vec![],
+        seal: None,
+        payback_seal: None,
     };
+    if let Some(u) = &unlocked {
+        st.seal_with(&u.key);
+    }
     write_json(&burner_path(ctx, burner), &st)?;
     let mut landed = 0;
     match approval {
@@ -1249,18 +1647,37 @@ async fn sweep_token(rpc: &Rpc, chain: &Chain, signer: &Signer, st: &BurnerState
     }))
 }
 
-async fn open_burner(ctx: &Ctx, address: Address) -> Result<(BurnerState, Chain, Rpc, Signer), Refusal> {
+/// With `ask` false it never opens a page or prompt: locked keys and unapproved settings refuse.
+async fn open_burner(ctx: &Ctx, address: Address, ask: bool) -> Result<(BurnerState, Chain, Rpc, Signer), Refusal> {
     let st: BurnerState = read_json(&burner_path(ctx, address)).ok_or(BURNER_UNKNOWN)?;
+    if st.address != address {
+        return Err(BURNER_UNKNOWN);
+    }
+    if Some(st.funder) != ctx.user() {
+        return Err(BURNER_FUNDER);
+    }
     let chain = ctx.chain(st.chain_id)?;
+    if ask {
+        settings_guard(ctx, chain.id).await?;
+    } else if !settings_approved(ctx) {
+        return Err(SETTINGS_UNAPPROVED);
+    }
     let rpc = ctx.rpc(&chain);
     check_rpc(&rpc, &chain).await?;
-    let k = burner_key(ctx, address);
-    let signer = Signer::Local(tokio::task::spawn_blocking(move || k.open()).await.map_err(|_| key_err(KeyError::Io))?.map_err(key_err)?);
+    let rows = vec![
+        ("Action".to_string(), "Return a burner's funds to you".to_string()),
+        ("Chain".into(), format!("{} ({})", chain.name, chain.id)),
+        ("Burner".into(), address.to_string()),
+        ("Funds go to".into(), st.funder.to_string()),
+    ];
+    let checks = vec!["it may send only back to the address that funded it".to_string()];
+    let signer =
+        hot_signer(ctx, burner_key(ctx, address), address, Some((&st, Need::Payback)), ask.then(|| unlock_prompt("a burner", rows, checks, vec![]))).await?;
     Ok((st, chain, rpc, signer))
 }
 
 pub async fn burner_sweep(ctx: &Ctx, address: Address, token: Address) -> Result<Value, Refusal> {
-    let (mut st, chain, rpc, signer) = open_burner(ctx, address).await?;
+    let (mut st, chain, rpc, signer) = open_burner(ctx, address, true).await?;
     let _g = ctx.send_lock.lock().await;
     if token != NATIVE && !st.tokens.contains(&token) {
         st.tokens.push(token);
@@ -1271,7 +1688,11 @@ pub async fn burner_sweep(ctx: &Ctx, address: Address, token: Address) -> Result
 }
 
 pub async fn burner_close(ctx: &Ctx, address: Address) -> Result<Value, Refusal> {
-    let (mut st, chain, rpc, signer) = open_burner(ctx, address).await?;
+    burner_close_with(ctx, address, true).await
+}
+
+async fn burner_close_with(ctx: &Ctx, address: Address, ask: bool) -> Result<Value, Refusal> {
+    let (mut st, chain, rpc, signer) = open_burner(ctx, address, ask).await?;
     let _g = ctx.send_lock.lock().await;
     let mut out = vec![];
     let mut all_tokens_empty = true;
@@ -1318,7 +1739,7 @@ pub async fn close_expired(ctx: &Ctx) -> Vec<Value> {
     let t = now();
     let mut out = vec![];
     for b in burners(ctx).into_iter().filter(|b| !b.closed && b.expires <= t) {
-        out.push(burner_close(ctx, b.address).await.unwrap_or_else(|r| r.json()));
+        out.push(burner_close_with(ctx, b.address, ctx.interactive).await.unwrap_or_else(|r| r.json()));
     }
     out
 }
@@ -1338,6 +1759,15 @@ pub async fn burner_view(ctx: &Ctx, b: &BurnerState) -> Value {
     }
     json!({"address": b.address.to_string(), "chainId": b.chain_id, "chain": chain.name, "funder": b.funder.to_string(), "expires": b.expires, "expiresUtc": ui::utc(b.expires),
         "closed": b.closed, "pendingFunding": b.pending_funding, "fundingTxs": b.funding_txs, "funded": b.funded, "balances": balances, "allowUnpriced": b.allow_unpriced})
+}
+
+/// Re-encrypts every hot key that has a `.pass` file with `password`, then deletes the file.
+pub fn lock_hot_keys(ctx: &Ctx, password: &str) -> Vec<(PathBuf, Result<Address, KeyError>)> {
+    hot_keys(ctx).into_iter().filter(|k| k.has_pass_file()).map(|k| (k.key.clone(), k.lock(password))).collect()
+}
+
+pub fn pass_files(ctx: &Ctx) -> usize {
+    hot_keys(ctx).iter().filter(|k| k.has_pass_file()).count()
 }
 
 pub fn wallet_info(ctx: &Ctx) -> Value {

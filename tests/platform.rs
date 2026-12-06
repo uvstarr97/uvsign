@@ -69,11 +69,23 @@ fn hot_key_files_are_private() {
     loosen(&home);
     let dir = home.join("burners");
     let k = HotKey::at(&dir, "test");
-    k.create().unwrap();
-    k.open().unwrap();
+    k.create(None).unwrap();
+    k.open(None).unwrap();
     assert_private(&dir, true);
     assert_private(&k.key, false);
     assert_private(&k.pass, false);
+}
+
+#[test]
+fn locked_hot_key_stays_private() {
+    let home = tempfile::tempdir().unwrap().keep();
+    let dir = home.join("burners");
+    let k = HotKey::at(&dir, "test");
+    let a = k.create(None).unwrap();
+    assert_eq!(k.lock("hot-horse").unwrap(), a);
+    assert!(!k.pass.exists());
+    assert_private(&k.key, false);
+    assert_eq!(k.open(Some("hot-horse")).unwrap().address(), a);
 }
 
 #[test]
@@ -147,13 +159,13 @@ fn home_owned_by_another_account_is_refused() {
     let e = Config::default().save(&home).unwrap_err();
     assert_eq!(e.kind(), std::io::ErrorKind::PermissionDenied, "{e}");
     assert!(!home.join("config.toml").exists());
-    assert!(HotKey::at(&home.join("burners"), "x").create().is_err());
+    assert!(HotKey::at(&home.join("burners"), "x").create(None).is_err());
     assert!(!home.join("burners").join("x.pass").exists());
     let mine = tempfile::tempdir().unwrap().keep().join("uvsign");
     std::fs::create_dir_all(mine.join("burners")).unwrap();
     loosen(&mine);
     assert!(cmd(&["icacls", mine.join("burners").to_str().unwrap(), "/setowner", "*S-1-5-19"]));
-    assert!(HotKey::at(&mine.join("burners"), "x").create().is_err());
+    assert!(HotKey::at(&mine.join("burners"), "x").create(None).is_err());
     assert!(!mine.join("burners").join("x.pass").exists());
     assert_eq!(Config::default().save(&mine).unwrap_err().kind(), std::io::ErrorKind::PermissionDenied);
 }
@@ -191,7 +203,7 @@ fn junction_home_protects_the_target() {
     assert!(cmd(&["mklink", "/J", link.to_str().unwrap(), target.to_str().unwrap()]), "mklink /J failed");
     Config::default().save(&link).unwrap();
     let k = HotKey::at(&link.join("burners"), "x");
-    k.create().unwrap();
+    k.create(None).unwrap();
     assert_private(&target, true);
     assert_private(&target.join("config.toml"), false);
     assert_private(&target.join("burners"), true);
@@ -207,7 +219,7 @@ fn fat_volume_is_refused() {
     let e = Config::default().save(&home).unwrap_err();
     assert_eq!(e.kind(), std::io::ErrorKind::PermissionDenied, "{e}");
     assert!(e.to_string().contains("without access control"), "{e}");
-    assert!(HotKey::at(&home.join("burners"), "x").create().is_err());
+    assert!(HotKey::at(&home.join("burners"), "x").create(None).is_err());
     assert!(!home.join("config.toml").exists() && !home.join("burners").join("x.pass").exists());
 }
 

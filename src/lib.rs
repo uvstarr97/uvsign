@@ -12,6 +12,8 @@ pub mod ops;
 pub mod price;
 pub mod route;
 pub mod rpc;
+pub mod seal;
+pub mod settings;
 pub mod setup;
 pub mod ui;
 pub mod update;
